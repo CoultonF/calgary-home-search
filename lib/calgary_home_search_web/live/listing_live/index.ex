@@ -5,6 +5,8 @@ defmodule CalgaryHomeSearchWeb.ListingLive.Index do
   alias CalgaryHomeSearch.Listings.Listing
   alias CalgaryHomeSearch.Neighbourhoods
 
+  @filter_keys ~w(address sort status price_min price_max bedrooms_min neighbourhood_id)
+
   @impl true
   def render(assigns) do
     ~H"""
@@ -80,6 +82,13 @@ defmodule CalgaryHomeSearchWeb.ListingLive.Index do
         </.form>
       </div>
 
+      <div
+        id="listings-map"
+        phx-hook="MapHook"
+        class="mb-6 w-full h-[400px] rounded-lg border border-zinc-200 overflow-hidden"
+      >
+      </div>
+
       <.table
         id="listings"
         rows={@streams.listings}
@@ -118,26 +127,44 @@ defmodule CalgaryHomeSearchWeb.ListingLive.Index do
       |> Enum.sort_by(& &1.name)
       |> Enum.map(&{&1.name, &1.id})
 
-    filters = default_filters()
-
     {:ok,
      socket
      |> assign(:page_title, "Listings")
-     |> assign(:filters, filters)
-     |> assign(:filter_form, to_form(filters, as: :filters))
-     |> assign(:neighbourhood_options, neighbourhood_options)
-     |> stream(:listings, list_listings(filters), reset: true)}
+     |> assign(:neighbourhood_options, neighbourhood_options)}
   end
 
   @impl true
-  def handle_event("filter", %{"filters" => filter_params}, socket) do
-    filters = normalize_filters(filter_params)
+  def handle_params(params, _uri, socket) do
+    filters = params_to_filters(params)
+    listings = list_listings(filters)
 
     {:noreply,
      socket
      |> assign(:filters, filters)
      |> assign(:filter_form, to_form(filters, as: :filters))
-     |> stream(:listings, list_listings(filters), reset: true)}
+     |> stream(:listings, listings, reset: true)
+     |> push_listing_markers(listings)}
+  end
+
+  @impl true
+  def handle_event("map_ready", _params, socket) do
+    listings = list_listings(socket.assigns.filters)
+    {:noreply, push_listing_markers(socket, listings)}
+  end
+
+  def handle_event("filter", %{"filters" => filter_params}, socket) do
+    filters = normalize_filters(filter_params)
+    query_params = filters_to_query_params(filters)
+
+    {:noreply, push_patch(socket, to: ~p"/listings?#{query_params}")}
+  end
+
+  def handle_event("listing_clicked", %{"id" => _id}, socket) do
+    {:noreply, socket}
+  end
+
+  def handle_event("map_click", _params, socket) do
+    {:noreply, socket}
   end
 
   def handle_event("delete", %{"id" => id}, socket) do
@@ -147,28 +174,44 @@ defmodule CalgaryHomeSearchWeb.ListingLive.Index do
     {:noreply, stream_delete(socket, :listings, listing)}
   end
 
+  defp params_to_filters(params) do
+    Enum.reduce(@filter_keys, default_filters(), fn key, acc ->
+      case Map.get(params, key) do
+        nil -> acc
+        "" -> acc
+        value -> Map.put(acc, key, value)
+      end
+    end)
+  end
+
+  defp filters_to_query_params(filters) do
+    filters
+    |> Enum.reject(fn {_k, v} -> v == "" or is_nil(v) end)
+    |> Map.new()
+  end
+
+  defp push_listing_markers(socket, listings) do
+    listing_data =
+      Enum.map(listings, fn listing ->
+        %{
+          id: listing.id,
+          address: listing.address,
+          price: listing.price,
+          status: listing.status,
+          lat: listing.lat,
+          lng: listing.lng
+        }
+      end)
+
+    push_event(socket, "update_listings", %{listings: listing_data})
+  end
+
   defp default_filters do
-    %{
-      "address" => "",
-      "sort" => "",
-      "status" => "",
-      "price_min" => "",
-      "price_max" => "",
-      "bedrooms_min" => "",
-      "neighbourhood_id" => ""
-    }
+    Map.new(@filter_keys, fn key -> {key, ""} end)
   end
 
   defp normalize_filters(params) do
-    %{
-      "address" => Map.get(params, "address", ""),
-      "sort" => Map.get(params, "sort", ""),
-      "status" => Map.get(params, "status", ""),
-      "price_min" => Map.get(params, "price_min", ""),
-      "price_max" => Map.get(params, "price_max", ""),
-      "bedrooms_min" => Map.get(params, "bedrooms_min", ""),
-      "neighbourhood_id" => Map.get(params, "neighbourhood_id", "")
-    }
+    Map.new(@filter_keys, fn key -> {key, Map.get(params, key, "")} end)
   end
 
   defp list_listings(filters) do
