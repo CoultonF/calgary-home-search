@@ -1,80 +1,263 @@
 defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
   @moduledoc """
-  Scraper adapter for Realtor.ca listings.
+  Scraper adapter for Realtor.ca listings using Playwright browser automation.
 
-  Uses the Realtor.ca internal JSON API via Req to fetch
-  Calgary-area listings. The API endpoint is an unauthenticated POST
-  at `https://api2.realtor.ca/Listing.svc/PropertySearch_Post`
-  with form-encoded parameters.
+  Navigates to the Realtor.ca map search page with Calgary filters
+  (price $700K-$850K, residential property types, For Sale) and extracts
+  listing data from search result cards. Paginates by clicking the next-page
+  button and waiting for content to reload.
   """
 
   @behaviour CalgaryHomeSearch.Scrapers.Scraper
 
   require Logger
 
-  @api_url "https://api2.realtor.ca/Listing.svc/PropertySearch_Post"
+  alias CalgaryHomeSearch.Scrapers.PlaywrightRunner
 
-  # Calgary bounding box coordinates
-  @latitude_min "50.84"
-  @latitude_max "51.21"
-  @longitude_min "-114.32"
-  @longitude_max "-113.86"
+  @default_runner PlaywrightRunner
 
-  @records_per_page 50
-  @rate_limit_ms 2_000
+  @rate_limit_ms 3_000
 
-  @user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+  # Realtor.ca map search URL with Calgary filters:
+  # - Price: $700K-$850K
+  # - Property types: single family (1), townhouse/row (16)
+  # - Transaction type: For Sale (2)
+  # - Location: Calgary area bounding box
+  @search_url "https://www.realtor.ca/map#ZoomLevel=11&LatitudeMax=51.21&LongitudeMax=-113.86&LatitudeMin=50.84&LongitudeMin=-114.32&Sort=6-D&PropertyTypeGroupID=1&TransactionTypeId=2&PriceMin=700000&PriceMax=850000&Currency=CAD"
 
-  @default_runner CalgaryHomeSearch.Scrapers.PlaywrightRunner
+  # CSS selector for Realtor.ca results container (used to wait for page load)
+  @results_container_selector "[class*='listingCardList'], [class*='resultsGallery'], #listInnerContainer, .cardCon"
+
+  # JavaScript to extract listing data from the page
+  @extract_listings_js """
+  (() => {
+    const listings = [];
+    // Try multiple possible selectors for listing cards
+    const cardSelectors = [
+      '[class*="listingCard"]',
+      '[class*="cardCon"]',
+      '.listingCard',
+      '[data-testid*="listing"]',
+      '.cardList .card'
+    ];
+
+    let cards = [];
+    for (const sel of cardSelectors) {
+      cards = document.querySelectorAll(sel);
+      if (cards.length > 0) break;
+    }
+
+    cards.forEach(card => {
+      try {
+        const listing = {};
+
+        // MLS ID - look for it in various places
+        const mlsEl = card.querySelector('[class*="mlsNum"], [class*="mlsNumber"], [class*="MlsNumber"]');
+        if (mlsEl) {
+          listing.mls_id = mlsEl.textContent.trim().replace(/^MLS[®#:\\s]*/i, '');
+        }
+
+        // Address
+        const addrEl = card.querySelector('[class*="address"], [class*="Address"], .cardAddress');
+        if (addrEl) {
+          listing.address = addrEl.textContent.trim();
+        }
+
+        // Price
+        const priceEl = card.querySelector('[class*="price"], [class*="Price"], .cardPrice');
+        if (priceEl) {
+          listing.price_text = priceEl.textContent.trim();
+        }
+
+        // Bedrooms
+        const bedEl = card.querySelector('[class*="bed"], [class*="Bed"]');
+        if (bedEl) {
+          listing.bedrooms_text = bedEl.textContent.trim();
+        }
+
+        // Bathrooms
+        const bathEl = card.querySelector('[class*="bath"], [class*="Bath"]');
+        if (bathEl) {
+          listing.bathrooms_text = bathEl.textContent.trim();
+        }
+
+        // Property type
+        const typeEl = card.querySelector('[class*="propertyType"], [class*="PropertyType"], [class*="buildingType"]');
+        if (typeEl) {
+          listing.property_type = typeEl.textContent.trim();
+        }
+
+        // Listing URL - from link element
+        const linkEl = card.querySelector('a[href*="/real-estate/"]');
+        if (linkEl) {
+          listing.listing_url = linkEl.href;
+          // Try to extract MLS from URL if not found elsewhere
+          if (!listing.mls_id) {
+            const urlMatch = linkEl.href.match(/\\/real-estate\\/(\\d+)\\//);
+            if (urlMatch) listing.listing_id = urlMatch[1];
+          }
+        }
+
+        if (listing.address || listing.mls_id || listing.listing_url) {
+          listings.push(listing);
+        }
+      } catch(e) {
+        // Skip this card on error
+      }
+    });
+
+    return listings;
+  })()
+  """
+
+  @check_next_page_js """
+  (() => {
+    const selectors = [
+      '[class*="paginationNext"]:not(.disabled):not([disabled])',
+      '[class*="lnkNextResultsPage"]:not(.disabled):not([disabled])',
+      'a.nextBtn:not(.disabled):not([disabled])',
+      'button[aria-label*="Next"]:not(:disabled)',
+      'a[title*="Next"]:not(.disabled)'
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el) return true;
+    }
+    return false;
+  })()
+  """
+
+  @click_next_page_js """
+  (() => {
+    const selectors = [
+      '[class*="paginationNext"]:not(.disabled):not([disabled])',
+      '[class*="lnkNextResultsPage"]:not(.disabled):not([disabled])',
+      'a.nextBtn:not(.disabled):not([disabled])',
+      'button[aria-label*="Next"]:not(:disabled)',
+      'a[title*="Next"]:not(.disabled)'
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el) {
+        el.click();
+        return true;
+      }
+    }
+    return false;
+  })()
+  """
 
   @impl true
   def fetch_listings(opts \\ []) do
-    Logger.info("RealtorCa: Starting fetch_listings with opts: #{inspect(opts)}")
-    # :runner option for future Playwright-based scraping (US-008+)
-    _runner = Keyword.get(opts, :runner, @default_runner)
-    records_per_page = Keyword.get(opts, :records_per_page, @records_per_page)
-    req_options = Keyword.get(opts, :req_options, default_req_options())
+    runner = Keyword.get(opts, :runner, @default_runner)
     rate_limit_ms = Keyword.get(opts, :rate_limit_ms, @rate_limit_ms)
+    search_url = Keyword.get(opts, :search_url, @search_url)
 
-    case fetch_page(1, records_per_page, req_options) do
-      {:ok, %{"Results" => results, "Paging" => paging}} ->
-        total_pages = Map.get(paging, "TotalPages", 1)
-        Logger.info("RealtorCa: Page 1/#{total_pages} fetched, #{length(results)} results")
+    Logger.info("RealtorCa: Starting Playwright-based fetch_listings")
 
-        remaining_results =
-          fetch_remaining_pages(2, total_pages, records_per_page, req_options, rate_limit_ms)
+    case runner.start_link(Keyword.get(opts, :runner_opts, [])) do
+      {:ok, pid} ->
+        try do
+          result = scrape_search_results(runner, pid, search_url, rate_limit_ms)
+          result
+        after
+          runner.stop(pid)
+        end
 
-        {:ok, results ++ remaining_results}
-
-      {:ok, %{"Results" => results}} ->
-        {:ok, results}
-
-      {:error, reason} = error ->
-        Logger.error("RealtorCa: Failed to fetch page 1: #{inspect(reason)}")
-        error
+      {:error, reason} ->
+        Logger.error("RealtorCa: Failed to start PlaywrightRunner: #{inspect(reason)}")
+        {:error, reason}
     end
   end
 
-  defp default_req_options do
-    Application.get_env(:calgary_home_search, __MODULE__, [])
+  defp scrape_search_results(runner, pid, search_url, rate_limit_ms) do
+    # Navigate to search page
+    Logger.info("RealtorCa: Navigating to search page")
+
+    case runner.navigate(pid, search_url, timeout: 30_000) do
+      {:ok, _} ->
+        # Wait for results to load
+        wait_for_results(runner, pid)
+        # Extract listings from all pages
+        extract_all_pages(runner, pid, rate_limit_ms, [], 1)
+
+      {:error, reason} ->
+        Logger.error("RealtorCa: Failed to navigate to search page: #{inspect(reason)}")
+        {:ok, []}
+    end
+  end
+
+  defp wait_for_results(runner, pid) do
+    # Try to wait for results container, but don't fail if it times out
+    case runner.wait_for_selector(pid, @results_container_selector, timeout: 15_000) do
+      {:ok, _} ->
+        Logger.debug("RealtorCa: Results container found")
+        :ok
+
+      {:error, _} ->
+        # Try a shorter wait — results may already be loaded
+        Logger.debug("RealtorCa: Results container not found with primary selector, continuing")
+        :ok
+    end
+  end
+
+  defp extract_all_pages(runner, pid, rate_limit_ms, acc, page_num) do
+    Logger.info("RealtorCa: Extracting listings from page #{page_num}")
+
+    case runner.evaluate(pid, @extract_listings_js) do
+      {:ok, listings} when is_list(listings) and length(listings) > 0 ->
+        Logger.info("RealtorCa: Found #{length(listings)} listings on page #{page_num}")
+        all_listings = acc ++ listings
+
+        # Check for next page
+        case runner.evaluate(pid, @check_next_page_js) do
+          {:ok, true} ->
+            # Click next page with rate limiting
+            Process.sleep(rate_limit_ms)
+
+            case runner.evaluate(pid, @click_next_page_js) do
+              {:ok, true} ->
+                # Wait for new results to load
+                Process.sleep(rate_limit_ms)
+                wait_for_results(runner, pid)
+                extract_all_pages(runner, pid, rate_limit_ms, all_listings, page_num + 1)
+
+              _ ->
+                Logger.info("RealtorCa: Could not click next page, stopping at page #{page_num}")
+                {:ok, all_listings}
+            end
+
+          _ ->
+            Logger.info("RealtorCa: No more pages, stopping at page #{page_num}")
+            {:ok, all_listings}
+        end
+
+      {:ok, listings} when is_list(listings) ->
+        Logger.info("RealtorCa: No listings found on page #{page_num}")
+        {:ok, acc}
+
+      {:ok, _} ->
+        Logger.warning("RealtorCa: Unexpected result from listing extraction on page #{page_num}")
+        {:ok, acc}
+
+      {:error, reason} ->
+        Logger.error(
+          "RealtorCa: Failed to extract listings on page #{page_num}: #{inspect(reason)}"
+        )
+
+        {:ok, acc}
+    end
   end
 
   @impl true
-  def parse_listing(raw) do
-    property = Map.get(raw, "Property", %{})
-    building = Map.get(raw, "Building", %{})
-    address_data = get_in(property, ["Address"]) || %{}
-
-    address = Map.get(address_data, "AddressText") || build_address(property)
-    price = parse_price(Map.get(property, "Price"))
-    bedrooms = parse_integer(Map.get(building, "Bedrooms"))
-    bathrooms = parse_float(Map.get(building, "BathroomTotal"))
-    sqft = parse_sqft(Map.get(building, "SizeInterior"))
-    lat = parse_float(Map.get(address_data, "Latitude"))
-    lng = parse_float(Map.get(address_data, "Longitude"))
+  def parse_listing(raw) when is_map(raw) do
+    address = Map.get(raw, "address")
+    price = parse_price(Map.get(raw, "price_text"))
+    bedrooms = parse_integer(Map.get(raw, "bedrooms_text"))
+    bathrooms = parse_float(Map.get(raw, "bathrooms_text"))
+    property_type = Map.get(raw, "property_type")
+    mls_id = Map.get(raw, "mls_id")
     listing_url = build_listing_url(raw)
-
-    mls_id = Map.get(raw, "MlsNumber")
 
     {:ok,
      %{
@@ -82,41 +265,30 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
        price: price,
        bedrooms: bedrooms,
        bathrooms: bathrooms,
-       sqft: sqft,
+       sqft: nil,
        listing_url: listing_url,
        listing_source: "realtor_ca",
        status: "active",
-       lat: lat,
-       lng: lng,
-       mls_id: mls_id
+       lat: nil,
+       lng: nil,
+       mls_id: mls_id,
+       property_type: property_type
      }}
-  end
-
-  defp build_address(property) do
-    address_data = Map.get(property, "Address", %{})
-
-    [
-      Map.get(address_data, "StreetAddress"),
-      Map.get(address_data, "City"),
-      Map.get(address_data, "Province")
-    ]
-    |> Enum.reject(&is_nil/1)
-    |> Enum.join(", ")
-    |> case do
-      "" -> nil
-      addr -> addr
-    end
   end
 
   defp build_listing_url(raw) do
     cond do
-      url = Map.get(raw, "RelativeURLEn") ->
-        "https://www.realtor.ca" <> url
+      url = Map.get(raw, "listing_url") ->
+        if String.starts_with?(url, "http") do
+          url
+        else
+          "https://www.realtor.ca" <> url
+        end
 
-      id = Map.get(raw, "Id") ->
+      id = Map.get(raw, "listing_id") ->
         "https://www.realtor.ca/real-estate/#{id}"
 
-      mls = Map.get(raw, "MlsNumber") ->
+      mls = Map.get(raw, "mls_id") ->
         "https://www.realtor.ca/real-estate/#{mls}"
 
       true ->
@@ -139,7 +311,7 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
   defp parse_integer(nil), do: nil
 
   defp parse_integer(value) when is_binary(value) do
-    case Integer.parse(value) do
+    case value |> String.replace(~r/[^0-9]/, "") |> Integer.parse() do
       {int, _} -> int
       :error -> nil
     end
@@ -151,7 +323,9 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
   defp parse_float(nil), do: nil
 
   defp parse_float(value) when is_binary(value) do
-    case Float.parse(value) do
+    cleaned = String.replace(value, ~r/[^0-9.]/, "")
+
+    case Float.parse(cleaned) do
       {float, _} -> float
       :error -> nil
     end
@@ -160,172 +334,4 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
   defp parse_float(value) when is_float(value), do: value
   defp parse_float(value) when is_integer(value), do: value * 1.0
   defp parse_float(_), do: nil
-
-  defp parse_sqft(nil), do: nil
-
-  defp parse_sqft(value) when is_binary(value) do
-    value
-    |> String.replace(~r/[^0-9.]/, "")
-    |> case do
-      "" -> nil
-      cleaned -> parse_integer(cleaned)
-    end
-  end
-
-  defp parse_sqft(value) when is_integer(value), do: value
-  defp parse_sqft(_), do: nil
-
-  defp fetch_remaining_pages(
-         start_page,
-         total_pages,
-         _records_per_page,
-         _req_options,
-         _rate_limit_ms
-       )
-       when start_page > total_pages do
-    []
-  end
-
-  defp fetch_remaining_pages(
-         start_page,
-         total_pages,
-         records_per_page,
-         req_options,
-         rate_limit_ms
-       ) do
-    Enum.reduce(start_page..total_pages, [], fn page, acc ->
-      Process.sleep(rate_limit_ms)
-
-      case fetch_page(page, records_per_page, req_options) do
-        {:ok, %{"Results" => results}} ->
-          Logger.info(
-            "RealtorCa: Page #{page}/#{total_pages} fetched, #{length(results)} results"
-          )
-
-          acc ++ results
-
-        {:error, reason} ->
-          Logger.error("RealtorCa: Failed to fetch page #{page}: #{inspect(reason)}")
-          acc
-      end
-    end)
-  end
-
-  defp fetch_page(page, records_per_page, req_options) do
-    params = build_params(page, records_per_page)
-
-    if Keyword.has_key?(req_options, :plug) do
-      fetch_page_req(params, req_options)
-    else
-      fetch_page_curl(params)
-    end
-  end
-
-  # Used in tests via Req.Test stubs
-  defp fetch_page_req(params, req_options) do
-    req_opts =
-      Keyword.merge(
-        [
-          form: params,
-          headers: request_headers(),
-          receive_timeout: 30_000
-        ],
-        req_options
-      )
-
-    case Req.post(@api_url, req_opts) do
-      {:ok, %Req.Response{status: 200, body: body}} when is_map(body) ->
-        {:ok, body}
-
-      {:ok, %Req.Response{status: status}} ->
-        {:error, {:unexpected_status, status}}
-
-      {:error, reason} ->
-        {:error, reason}
-    end
-  end
-
-  # Production path: uses system curl to bypass Imperva TLS fingerprinting
-  defp fetch_page_curl(params) do
-    form_body = Enum.map_join(params, "&", fn {k, v} -> "#{URI.encode(k)}=#{URI.encode(v)}" end)
-
-    headers =
-      request_headers()
-      |> Enum.flat_map(fn {k, v} -> ["-H", "#{k}: #{v}"] end)
-
-    args =
-      [
-        "-s",
-        "-X",
-        "POST",
-        "-w",
-        "\n%{http_code}",
-        "--max-time",
-        "30",
-        "-H",
-        "content-type: application/x-www-form-urlencoded",
-        "--compressed"
-      ] ++
-        headers ++
-        [
-          "-d",
-          form_body,
-          @api_url
-        ]
-
-    case System.cmd("curl", args, stderr_to_stdout: true) do
-      {output, 0} ->
-        parse_curl_response(output)
-
-      {output, exit_code} ->
-        Logger.error("RealtorCa: curl exited with code #{exit_code}: #{output}")
-        {:error, {:curl_failed, exit_code}}
-    end
-  end
-
-  defp parse_curl_response(output) do
-    lines = String.split(output, "\n")
-    status_line = List.last(lines) |> String.trim()
-    body_text = lines |> Enum.drop(-1) |> Enum.join("\n")
-
-    case Integer.parse(status_line) do
-      {200, _} ->
-        case Jason.decode(body_text) do
-          {:ok, body} when is_map(body) -> {:ok, body}
-          {:ok, _} -> {:error, :unexpected_response_format}
-          {:error, reason} -> {:error, {:json_decode_error, reason}}
-        end
-
-      {status, _} ->
-        {:error, {:unexpected_status, status}}
-
-      :error ->
-        {:error, {:curl_parse_error, output}}
-    end
-  end
-
-  defp request_headers do
-    [
-      {"user-agent", @user_agent},
-      {"origin", "https://www.realtor.ca"},
-      {"referer", "https://www.realtor.ca/"},
-      {"accept", "*/*"},
-      {"accept-language", "en-US,en;q=0.9"}
-    ]
-  end
-
-  defp build_params(page, records_per_page) do
-    [
-      {"CultureId", "1"},
-      {"ApplicationId", "37"},
-      {"PropertySearchTypeId", "1"},
-      {"TransactionTypeId", "2"},
-      {"LatitudeMin", @latitude_min},
-      {"LatitudeMax", @latitude_max},
-      {"LongitudeMin", @longitude_min},
-      {"LongitudeMax", @longitude_max},
-      {"RecordsPerPage", to_string(records_per_page)},
-      {"CurrentPage", to_string(page)}
-    ]
-  end
 end
