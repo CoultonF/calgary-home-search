@@ -1,0 +1,43 @@
+# Caddyfile — HTTPS reverse proxy for Calgary Home Search
+#
+# Usage:
+#   1. Install Caddy: https://caddyserver.com/docs/install
+#   2. Set the PHX_HOST environment variable or replace {$PHX_HOST} below
+#   3. Run: caddy run --config Caddyfile
+#
+# Caddy automatically provisions and renews TLS certificates via Let's Encrypt.
+# For local development, use "localhost" as PHX_HOST to get a self-signed cert.
+
+{$PHX_HOST:localhost} {
+	reverse_proxy app:4000 {
+		# Pass original host and protocol headers for Phoenix force_ssl
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-For {remote_host}
+		header_up X-Real-IP {remote_host}
+
+		# WebSocket support for Phoenix LiveView
+		transport http {
+			versions 1.1 2
+		}
+
+		# Health check against the Phoenix health endpoint
+		health_uri /health
+		health_interval 30s
+		health_timeout 5s
+	}
+
+	# Gzip compression for static assets
+	encode gzip
+
+	# Security headers
+	header {
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy strict-origin-when-cross-origin
+	}
+
+	log {
+		output stdout
+		format console
+	}
+}
