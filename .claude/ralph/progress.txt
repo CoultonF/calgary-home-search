@@ -1,6 +1,14 @@
 ## Codebase Patterns
 - Use `Req` for all HTTP requests (never httpoison, tesla, or httpc)
 - Run `mix precommit` for quality checks (compile warnings-as-errors + format + test)
+- Playwright scraper script is at `scripts/playwright/scraper.js` — JSON-over-stdio protocol, one JSON command per stdin line, one JSON response per stdout line
+- Playwright scraper commands: launch, navigate, wait_for_selector, query_selector_all, get_text, get_attribute, evaluate, screenshot, close — commands are queued and executed sequentially
+- Playwright command format: `{id, command, args}` → response: `{id, result}` or `{id, error}` — id correlates requests with responses
+- Run `npm install` in `scripts/playwright/` to install Playwright; also need `npx playwright install chromium` and system deps for first-time setup
+- PlaywrightRunner GenServer is at `lib/calgary_home_search/scrapers/playwright_runner.ex` — spawns Node.js Playwright process via Erlang Port, JSON-over-stdio protocol, pending request map with ID correlation
+- PlaywrightRunner API: `start_link/1` (launches browser), `navigate/2`, `wait_for_selector/3`, `query_selector_all/2`, `get_text/2`, `get_attribute/3`, `evaluate/2`, `stop/1` — all return `{:ok, result}` or `{:error, reason}`
+- PlaywrightRunner accepts `:script_path`, `:node_path`, `:headless` opts in `start_link/1` — use `:script_path` in tests to point to the correct scraper.js location
+- PlaywrightRunner tests use `data:text/html,...` URLs to test browser operations without network access
 - Scraper adapters implement `CalgaryHomeSearch.Scrapers.Scraper` behaviour with `fetch_listings/1` and `parse_listing/1` callbacks
 - Scraper adapters live in `lib/calgary_home_search/scrapers/` with workers in `workers/` subdirectory
 - All schemas use binary_id primary keys and UTC timestamps
@@ -611,4 +619,67 @@
   - `DateTime.utc_now() |> DateTime.truncate(:second)` matches the `utc_datetime` column precision
   - Tests need `Process.sleep(1_100)` between inserts that must have different `recorded_at` values due to second-level precision
   - The function is ready to be called from ScrapeListings worker (US-013) after each listing upsert
+---
+
+## 2026-02-01 - US-005 (playwright-listing-scrapers branch)
+- Created `scripts/playwright/package.json` with `playwright` dependency (^1.52.0)
+- Created `scripts/playwright/scraper.js` — JSON-over-stdio protocol for browser automation
+- Supports all required commands: launch, navigate, wait_for_selector, query_selector_all, get_text, get_attribute, evaluate, screenshot, close
+- Command queue ensures sequential execution (async commands complete before next starts)
+- launch starts Chromium in headless mode by default (pass `headless: false` to override)
+- close shuts down the browser cleanly; SIGTERM/SIGINT/stdin close also trigger cleanup
+- Each command returns `{id, result}` on success or `{id, error}` on failure
+- Invalid JSON input returns error with `id: null`
+- `npm install` in `scripts/playwright/` completes successfully
+- Added `/scripts/playwright/node_modules/` to `.gitignore`
+- All 119 Elixir tests pass, typecheck passes
+- Files changed:
+  - `scripts/playwright/package.json` — new, playwright dependency
+  - `scripts/playwright/scraper.js` — new, JSON-over-stdio scraper
+  - `scripts/playwright/package-lock.json` — new, lockfile
+  - `.gitignore` — added scripts/playwright/node_modules/
+- **Learnings for future iterations:**
+  - The readline `line` event fires immediately for all buffered lines — async command handlers need a queue to ensure sequential execution
+  - When stdin closes (pipe ends), the process should wait for the command queue to drain before calling cleanup/exit
+  - `page.evaluate(expression)` takes a string expression and returns the result — use for extracting JSON data from script tags
+  - `page.$$(selector)` returns element handles; use `el.innerText()` for text content and `el.getAttribute(attr)` for attributes
+  - `screenshot()` without a path returns base64-encoded PNG; with a path it saves to file and returns "ok"
+  - Playwright browser install is separate from npm install: `npx playwright install chromium` downloads the browser, and system deps may need `sudo apt-get install` for headless operation
+  - US-006 will create the Elixir PlaywrightRunner GenServer that communicates with this script via Erlang Port
+---
+
+## 2026-02-01 - US-006 (playwright-listing-scrapers branch)
+- Created `CalgaryHomeSearch.Scrapers.PlaywrightRunner` GenServer module using Erlang Port
+- Port spawns `node scripts/playwright/scraper.js` with `:binary`, `:exit_status`, `{:line, 1_048_576}` options
+- `start_link/1` launches Node process and sends `launch` command synchronously during `init/1`
+- Accepts `:headless`, `:node_path`, `:script_path` options (all with sensible defaults)
+- Public API: `navigate/2`, `wait_for_selector/3`, `query_selector_all/2`, `get_text/2`, `get_attribute/3`, `evaluate/2`, `stop/1`
+- Each command gets a unique ID via `System.unique_integer([:positive, :monotonic])`
+- Pending requests stored in a map, responses correlated by ID
+- Per-command timeouts via `Process.send_after` — returns `{:error, :timeout}` on expiry
+- `stop/1` sends `close` command, sets `stopping: true` flag, GenServer terminates normally after close response
+- `terminate/2` sends `close` command and closes port as cleanup (handles Elixir process death)
+- `handle_info` for `:exit_status` replies to all pending callers with error and stops the GenServer
+- Wrote 19 tests covering all acceptance criteria:
+  - **start_link** (2): successful launch, invalid script path error
+  - **evaluate** (5): integer, string, object, null, array results
+  - **navigate + get_text** (3): data URL navigation, text extraction, nonexistent selector error
+  - **get_attribute** (2): attribute value, nonexistent selector error
+  - **query_selector_all** (2): multiple elements, empty result
+  - **wait_for_selector** (2): present selector succeeds, missing selector times out
+  - **stop** (2): clean shutdown, idempotent (double-stop safe)
+  - **process cleanup** (1): killed GenServer doesn't crash test process
+- All 138 tests pass (119 existing + 19 new), typecheck passes, mix precommit passes
+- Files changed:
+  - `lib/calgary_home_search/scrapers/playwright_runner.ex` — new PlaywrightRunner GenServer module
+  - `test/calgary_home_search/scrapers/playwright_runner_test.exs` — new test suite
+- **Learnings for future iterations:**
+  - `Port.open({:spawn_executable, path}, [:binary, :exit_status, {:args, [script]}, {:line, 1_048_576}, :stderr_to_stdout])` — `:stderr_to_stdout` merges stderr into the line stream so we can ignore non-JSON output gracefully
+  - `wait_for_response/3` uses a `receive` block during `init/1` to synchronously wait for the browser launch response — this ensures `start_link` only returns `{:ok, pid}` after the browser is ready
+  - The `stopping` flag prevents new commands after `stop/1` is called and triggers `{:stop, :normal, ...}` after the close response
+  - `PlaywrightRunner.stop/1` uses `catch :exit, _ -> :ok` to handle the case where the GenServer has already terminated
+  - Tests use `data:text/html,...` URLs to test browser operations without network access — no HTTP server needed
+  - `Process.flag(:trap_exit, true)` is needed in tests that kill linked processes to avoid the test process dying
+  - `File.cwd!/0` is used for `default_script_path` since `Application.app_dir/1` points into `_build/` which doesn't contain the scripts directory
+  - US-007 will create a Mock PlaywrightRunner for testing scrapers without a real browser
 ---
