@@ -42,13 +42,19 @@
             mix local.hex --if-missing --force 2>/dev/null
             mix local.rebar --if-missing --force 2>/dev/null
 
+            # Load .env if it exists (for HouseSigma credentials, etc.)
+            set -a
+            [ -f .env ] && source .env
+            set +a
+
             echo "Calgary Home Search dev shell loaded"
             echo "  Elixir: $(elixir --version | tail -1)"
             echo "  Node:   $(node --version)"
             echo "  Pg:     $(psql --version)"
           '';
 
-          LANG = "en_US.UTF-8";
+          LANG = "C.UTF-8";
+          ELIXIR_ERL_OPTIONS = "+fnu";
           ERL_AFLAGS = "-kernel shell_history enabled";
         };
       });

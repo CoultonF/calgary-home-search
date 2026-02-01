@@ -1,0 +1,39 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Phoenix: Setup & Server",
+      "type": "shell",
+      "command": "nix develop --command bash -c 'mix setup && mix phx.server'",
+      "group": "none",
+      "isBackground": true,
+      "problemMatcher": [
+        {
+          "pattern": { "regexp": ".", "file": 1, "location": 2, "message": 3 },
+          "background": {
+            "activeOnStart": true,
+            "beginsPattern": "^Calgary Home Search dev shell loaded",
+            "endsPattern": "\\[info\\] Running .* with Bandit"
+          }
+        }
+      ],
+      "detail": "Run mix setup then start Phoenix dev server"
+    },
+    {
+      "label": "Scrape Listings",
+      "type": "shell",
+      "command": "nix develop --command bash -c 'mix run -e \"CalgaryHomeSearch.Scrapers.Workers.ScrapeListings.new(%{}) |> Oban.insert()\"'",
+      "group": "none",
+      "problemMatcher": [],
+      "detail": "Enqueue an immediate ScrapeListings Oban job"
+    },
+    {
+      "label": "Sync Geo Layers",
+      "type": "shell",
+      "command": "nix develop --command bash -c 'mix run -e \"CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayers.new(%{}) |> Oban.insert()\"'",
+      "group": "none",
+      "problemMatcher": [],
+      "detail": "Enqueue an immediate SyncGeoLayers Oban job"
+    }
+  ]
+}

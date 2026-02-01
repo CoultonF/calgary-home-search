@@ -3,22 +3,36 @@ defmodule CalgaryHomeSearchWeb.MapLive do
 
   alias CalgaryHomeSearch.Geo.Layer
   alias CalgaryHomeSearch.Listings
+  alias CalgaryHomeSearch.Listings.Listing
   alias CalgaryHomeSearch.Neighbourhoods
   alias CalgaryHomeSearch.Repo
 
   import Ecto.Query
 
+  # Calgary's quadrant dividing lines (Centre St / Bow River)
+  @calgary_center_lat 51.0486
+  @calgary_center_lng -114.0628
+
   @impl true
   def mount(_params, _session, socket) do
     layers = Repo.all(from l in Layer, where: not is_nil(l.geojson))
-    listings = Listings.list_listings()
+    filters = default_filters()
+    listings = Listings.list_listings(filters)
+    boundary_options = build_boundary_options(layers)
 
     {:ok,
      socket
      |> assign(:layers, layers)
      |> assign(:listings, listings)
+     |> assign(:filters, filters)
+     |> assign(:filter_form, to_form(filters, as: :filters))
+     |> assign(:boundary_options, boundary_options)
+     |> assign(:neighbourhood_search, "")
+     |> assign(:show_neighbourhood_dropdown, false)
+     |> assign(:filtered_boundary_options, group_by_quadrant(boundary_options))
      |> assign(:selected_listing, nil)
      |> assign(:selected_neighbourhood, nil)
+     |> assign(:selected_boundary_name, nil)
      |> assign(:layer_visibility, %{})}
   end
 
@@ -37,27 +51,28 @@ defmodule CalgaryHomeSearchWeb.MapLive do
         }
       end)
 
-    listing_data =
-      Enum.map(socket.assigns.listings, fn listing ->
-        %{
-          id: listing.id,
-          address: listing.address,
-          price: listing.price,
-          status: listing.status,
-          lat: listing.lat,
-          lng: listing.lng
-        }
-      end)
-
     {:noreply,
      socket
      |> push_event("update_layers", %{layers: layer_data})
-     |> push_event("update_listings", %{listings: listing_data})}
+     |> push_listings(socket.assigns.listings)}
   end
 
   @impl true
   def handle_event("map_click", %{"lat" => _lat, "lng" => _lng}, socket) do
     {:noreply, socket}
+  end
+
+  @impl true
+  def handle_event("filter", %{"filters" => params}, socket) do
+    filters = normalize_filters(params)
+    listings = Listings.list_listings(filters)
+
+    {:noreply,
+     socket
+     |> assign(:filters, filters)
+     |> assign(:filter_form, to_form(filters, as: :filters))
+     |> assign(:listings, listings)
+     |> push_listings(listings)}
   end
 
   @impl true
@@ -68,31 +83,81 @@ defmodule CalgaryHomeSearchWeb.MapLive do
 
   @impl true
   def handle_event("close_detail", _params, socket) do
+    listings = apply_current_filters(socket)
+
     {:noreply,
      socket
      |> assign(:selected_listing, nil)
-     |> assign(:selected_neighbourhood, nil)}
+     |> assign(:selected_neighbourhood, nil)
+     |> assign(:selected_boundary_name, nil)
+     |> assign(:listings, listings)
+     |> push_listings(listings)
+     |> push_event("highlight_boundary", %{name: nil})}
   end
 
   @impl true
   def handle_event("boundary_clicked", %{"name" => name}, socket) do
-    case Neighbourhoods.get_neighbourhood_by_name(name) do
-      nil ->
-        {:noreply, assign(socket, :selected_neighbourhood, nil)}
+    current_name = socket.assigns.selected_boundary_name
 
-      neighbourhood ->
-        listing_count = Listings.listing_count_for_neighbourhood(neighbourhood.id)
-        avg_price = Listings.average_price_for_neighbourhood(neighbourhood.id)
+    already_selected? =
+      current_name != nil &&
+        String.downcase(current_name) == String.downcase(name)
 
-        {:noreply,
-         socket
-         |> assign(:selected_neighbourhood, %{
-           neighbourhood: neighbourhood,
-           listing_count: listing_count,
-           avg_price: avg_price
-         })
-         |> assign(:selected_listing, nil)}
+    if already_selected? do
+      {:noreply, deselect_boundary(socket)}
+    else
+      socket =
+        socket
+        |> assign(:selected_boundary_name, name)
+        |> assign(:selected_listing, nil)
+        |> push_event("highlight_boundary", %{name: name})
+
+      {:noreply, apply_boundary_selection(socket, name)}
     end
+  end
+
+  @impl true
+  def handle_event("neighbourhood_search", %{"query" => query}, socket) do
+    filtered = filter_boundaries(socket.assigns.boundary_options, query)
+
+    {:noreply,
+     socket
+     |> assign(:neighbourhood_search, query)
+     |> assign(:show_neighbourhood_dropdown, true)
+     |> assign(:filtered_boundary_options, group_by_quadrant(filtered))}
+  end
+
+  @impl true
+  def handle_event("open_neighbourhood_dropdown", _params, socket) do
+    filtered =
+      filter_boundaries(socket.assigns.boundary_options, socket.assigns.neighbourhood_search)
+
+    {:noreply,
+     socket
+     |> assign(:show_neighbourhood_dropdown, true)
+     |> assign(:filtered_boundary_options, group_by_quadrant(filtered))}
+  end
+
+  @impl true
+  def handle_event("close_neighbourhood_dropdown", _params, socket) do
+    {:noreply,
+     socket
+     |> assign(:show_neighbourhood_dropdown, false)
+     |> assign(:neighbourhood_search, "")}
+  end
+
+  @impl true
+  def handle_event("select_neighbourhood", %{"name" => name}, socket) do
+    socket =
+      socket
+      |> assign(:neighbourhood_search, "")
+      |> assign(:show_neighbourhood_dropdown, false)
+      |> assign(:selected_boundary_name, name)
+      |> assign(:selected_listing, nil)
+      |> push_event("highlight_boundary", %{name: name})
+      |> push_event("fly_to_boundary", %{name: name})
+
+    {:noreply, apply_boundary_selection(socket, name)}
   end
 
   @impl true
@@ -107,17 +172,169 @@ defmodule CalgaryHomeSearchWeb.MapLive do
      |> push_event("toggle_layer", %{layer_id: id, visible: !current})}
   end
 
+  defp push_listings(socket, listings) do
+    listing_data =
+      Enum.map(listings, fn listing ->
+        %{
+          id: listing.id,
+          address: listing.address,
+          price: listing.price,
+          status: listing.status,
+          lat: listing.lat,
+          lng: listing.lng
+        }
+      end)
+
+    push_event(socket, "update_listings", %{listings: listing_data})
+  end
+
   defp layer_color("Community Boundaries"), do: "#0088aa"
   defp layer_color("Parks Pathways"), do: "#e67e22"
-  defp layer_color("Parks and Bike Map"), do: "#27ae60"
+  defp layer_color("Parks Trails"), do: "#27ae60"
   defp layer_color(_), do: "#666666"
 
   @impl true
   def render(assigns) do
     ~H"""
     <div class="h-screen flex flex-col">
+      <%!-- Top bar --%>
+      <div class="bg-gray-900 px-4 flex items-center gap-4 h-12 z-20 shadow-md">
+        <%!-- Left: Navigation --%>
+        <div class="flex items-center gap-4 shrink-0">
+          <.link navigate={~p"/"} class="text-sm font-bold text-white whitespace-nowrap tracking-tight">
+            CalgaryHomeSearch
+          </.link>
+          <div class="w-px h-5 bg-gray-700"></div>
+          <nav class="flex items-center gap-1">
+            <span class="text-sm font-medium text-white bg-gray-700 px-2.5 py-1 rounded">Map</span>
+            <.link navigate={~p"/listings"} class="text-sm font-medium text-gray-400 hover:text-white px-2.5 py-1 rounded hover:bg-gray-800 transition-colors">
+              Listings
+            </.link>
+            <.link navigate={~p"/neighbourhoods"} class="text-sm font-medium text-gray-400 hover:text-white px-2.5 py-1 rounded hover:bg-gray-800 transition-colors">
+              Neighbourhoods
+            </.link>
+          </nav>
+        </div>
+
+        <%!-- Neighbourhood selector --%>
+        <div class="relative shrink-0" id="neighbourhood-selector">
+          <form phx-change="neighbourhood_search" class="relative">
+            <svg
+              class="absolute left-2 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-500 pointer-events-none"
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke-width="2"
+              stroke="currentColor"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d="M21 21l-5.197-5.197m0 0A7.5 7.5 0 105.196 5.196a7.5 7.5 0 0010.607 10.607z"
+              />
+            </svg>
+            <input
+              type="text"
+              name="query"
+              value={@neighbourhood_search}
+              placeholder="Go to neighbourhood..."
+              phx-focus="open_neighbourhood_dropdown"
+              phx-debounce="150"
+              autocomplete="off"
+              class="text-xs h-8 pl-7 pr-2 rounded bg-gray-800 border-gray-700 text-gray-200 placeholder-gray-500 focus:border-blue-500 focus:ring-blue-500 w-52"
+            />
+          </form>
+
+          <%!-- Backdrop to close dropdown on outside click --%>
+          <div
+            :if={@show_neighbourhood_dropdown}
+            class="fixed inset-0 z-30"
+            phx-click="close_neighbourhood_dropdown"
+          >
+          </div>
+
+          <%!-- Dropdown results --%>
+          <div
+            :if={@show_neighbourhood_dropdown}
+            class="absolute top-full left-0 mt-1 w-64 max-h-80 overflow-y-auto bg-gray-800 rounded-lg shadow-xl border border-gray-700 z-40"
+          >
+            <div :if={@filtered_boundary_options == []} class="px-3 py-4 text-xs text-gray-500 text-center">
+              No neighbourhoods found
+            </div>
+            <div :for={{quadrant, items} <- @filtered_boundary_options}>
+              <div class="px-3 py-1.5 text-[10px] font-semibold text-gray-500 uppercase tracking-wider bg-gray-900/60 sticky top-0">
+                {quadrant_label(quadrant)}
+              </div>
+              <button
+                :for={item <- items}
+                type="button"
+                phx-click="select_neighbourhood"
+                phx-value-name={item.name}
+                class="w-full text-left px-3 py-1.5 text-xs text-gray-300 hover:bg-gray-700 hover:text-white transition-colors"
+              >
+                {item.display_name}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="w-px h-5 bg-gray-700 shrink-0"></div>
+
+        <%!-- Center: Filters --%>
+        <div class="flex-1 flex items-center justify-center">
+          <.form for={@filter_form} phx-change="filter" class="flex items-center gap-2">
+            <select
+              name="filters[status]"
+              class="text-xs h-8 px-2 rounded bg-gray-800 border-gray-700 text-gray-200 focus:border-blue-500 focus:ring-blue-500"
+              value={@filter_form[:status].value}
+            >
+              <option value="">Status</option>
+              <option :for={s <- Listing.statuses()} value={s} selected={@filter_form[:status].value == s}>
+                {String.capitalize(s)}
+              </option>
+            </select>
+            <input
+              type="number"
+              name="filters[price_min]"
+              value={@filter_form[:price_min].value}
+              placeholder="Min $"
+              class="text-xs h-8 px-2 rounded bg-gray-800 border-gray-700 text-gray-200 placeholder-gray-500 focus:border-blue-500 focus:ring-blue-500 w-24"
+            />
+            <input
+              type="number"
+              name="filters[price_max]"
+              value={@filter_form[:price_max].value}
+              placeholder="Max $"
+              class="text-xs h-8 px-2 rounded bg-gray-800 border-gray-700 text-gray-200 placeholder-gray-500 focus:border-blue-500 focus:ring-blue-500 w-24"
+            />
+            <select
+              name="filters[bedrooms_min]"
+              class="text-xs h-8 px-2 rounded bg-gray-800 border-gray-700 text-gray-200 focus:border-blue-500 focus:ring-blue-500"
+              value={@filter_form[:bedrooms_min].value}
+            >
+              <option value="">Beds</option>
+              <option :for={b <- 1..5} value={b} selected={@filter_form[:bedrooms_min].value == to_string(b)}>
+                {b}+
+              </option>
+            </select>
+          </.form>
+        </div>
+
+        <%!-- Right: Selected community badge --%>
+        <div class="shrink-0">
+          <span
+            :if={@selected_boundary_name}
+            class="inline-flex items-center gap-1 bg-orange-500 text-white px-3 py-1 rounded-full text-xs font-semibold shadow-sm"
+          >
+            {title_case(@selected_boundary_name)}
+            <button phx-click="close_detail" class="ml-1 text-orange-200 hover:text-white transition-colors">&times;</button>
+          </span>
+        </div>
+      </div>
+
       <div class="flex-1 relative">
-        <div id="map" phx-hook="MapHook" class="w-full h-full"></div>
+        <div id="map-container" phx-update="ignore" class="w-full h-full">
+          <div id="map" phx-hook="MapHook" class="w-full h-full"></div>
+        </div>
 
         <%!-- Layer controls --%>
         <div
@@ -170,11 +387,11 @@ defmodule CalgaryHomeSearchWeb.MapLive do
             </div>
             <div class="flex items-center gap-2">
               <span
-                class="inline-block w-4 h-3 rounded-sm border border-[#27ae60]/40 flex-shrink-0"
-                style="background-color: #27ae60; opacity: 0.35;"
+                class="inline-block w-4 h-0.5 rounded flex-shrink-0"
+                style="background-color: #27ae60;"
               >
               </span>
-              <span class="text-xs text-gray-600">Parks and Bike Map</span>
+              <span class="text-xs text-gray-600">Parks Trails</span>
             </div>
           </div>
         </div>
@@ -290,6 +507,147 @@ defmodule CalgaryHomeSearchWeb.MapLive do
       </div>
     </div>
     """
+  end
+
+  defp deselect_boundary(socket) do
+    listings = apply_current_filters(socket)
+
+    socket
+    |> assign(:selected_boundary_name, nil)
+    |> assign(:selected_neighbourhood, nil)
+    |> assign(:selected_listing, nil)
+    |> assign(:listings, listings)
+    |> push_listings(listings)
+    |> push_event("highlight_boundary", %{name: nil})
+  end
+
+  defp apply_boundary_selection(socket, name) do
+    case Neighbourhoods.get_neighbourhood_by_name(name) do
+      nil ->
+        listings = apply_current_filters(socket)
+
+        socket
+        |> assign(:selected_neighbourhood, nil)
+        |> assign(:listings, listings)
+        |> push_listings(listings)
+
+      neighbourhood ->
+        listing_count = Listings.listing_count_for_neighbourhood(neighbourhood.id)
+        avg_price = Listings.average_price_for_neighbourhood(neighbourhood.id)
+        filtered = Listings.listings_for_neighbourhood(neighbourhood.id)
+
+        socket
+        |> assign(:selected_neighbourhood, %{
+          neighbourhood: neighbourhood,
+          listing_count: listing_count,
+          avg_price: avg_price
+        })
+        |> push_listings(filtered)
+    end
+  end
+
+  defp build_boundary_options(layers) do
+    community_layer = Enum.find(layers, &(&1.name == "Community Boundaries"))
+
+    if community_layer && community_layer.geojson do
+      features = get_in(community_layer.geojson, ["features"]) || []
+
+      features
+      |> Enum.map(fn feature ->
+        name = get_in(feature, ["properties", "name"]) || ""
+        coords = get_in(feature, ["geometry", "coordinates"]) || []
+        {lat, lng} = compute_centroid(coords)
+        quad = quadrant(lat, lng)
+        %{name: name, quadrant: quad, display_name: title_case(name)}
+      end)
+      |> Enum.filter(&(&1.name != ""))
+      |> Enum.sort_by(&{quadrant_order(&1.quadrant), &1.display_name})
+    else
+      []
+    end
+  end
+
+  defp compute_centroid(coordinates) do
+    points = flatten_coords(coordinates)
+
+    if points != [] do
+      {sum_lng, sum_lat, count} =
+        Enum.reduce(points, {0.0, 0.0, 0}, fn
+          [lng, lat | _], {slng, slat, n} -> {slng + lng, slat + lat, n + 1}
+          _, acc -> acc
+        end)
+
+      if count > 0, do: {sum_lat / count, sum_lng / count}, else: {0.0, 0.0}
+    else
+      {0.0, 0.0}
+    end
+  end
+
+  defp flatten_coords([]), do: []
+
+  defp flatten_coords([[num | _] | _] = coords) when is_number(num), do: coords
+
+  defp flatten_coords(coords) when is_list(coords) do
+    Enum.flat_map(coords, &flatten_coords/1)
+  end
+
+  defp flatten_coords(_), do: []
+
+  defp quadrant(lat, lng) do
+    cond do
+      lat >= @calgary_center_lat and lng < @calgary_center_lng -> "NW"
+      lat >= @calgary_center_lat and lng >= @calgary_center_lng -> "NE"
+      lat < @calgary_center_lat and lng < @calgary_center_lng -> "SW"
+      lat < @calgary_center_lat and lng >= @calgary_center_lng -> "SE"
+    end
+  end
+
+  defp quadrant_order("NW"), do: 0
+  defp quadrant_order("NE"), do: 1
+  defp quadrant_order("SW"), do: 2
+  defp quadrant_order("SE"), do: 3
+  defp quadrant_order(_), do: 4
+
+  defp quadrant_label("NW"), do: "Northwest"
+  defp quadrant_label("NE"), do: "Northeast"
+  defp quadrant_label("SW"), do: "Southwest"
+  defp quadrant_label("SE"), do: "Southeast"
+  defp quadrant_label(q), do: q
+
+  defp group_by_quadrant(options) do
+    options
+    |> Enum.group_by(& &1.quadrant)
+    |> Enum.sort_by(fn {q, _} -> quadrant_order(q) end)
+  end
+
+  defp filter_boundaries(options, ""), do: options
+
+  defp filter_boundaries(options, query) do
+    q = String.downcase(query)
+    Enum.filter(options, fn opt -> String.contains?(String.downcase(opt.display_name), q) end)
+  end
+
+  defp title_case(nil), do: ""
+
+  defp title_case(name) do
+    name
+    |> String.downcase()
+    |> String.split(" ")
+    |> Enum.map_join(" ", &String.capitalize/1)
+  end
+
+  defp default_filters do
+    %{"status" => "", "price_min" => "", "price_max" => "", "bedrooms_min" => ""}
+  end
+
+  defp normalize_filters(params) do
+    Map.new(~w(status price_min price_max bedrooms_min), fn key ->
+      {key, Map.get(params, key, "")}
+    end)
+  end
+
+  defp apply_current_filters(socket) do
+    Listings.list_listings(socket.assigns.filters)
   end
 
   defp format_number(nil), do: ""

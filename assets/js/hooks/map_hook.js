@@ -3,6 +3,9 @@ import maplibregl from "maplibre-gl"
 const MapHook = {
   mounted() {
     this.boundaryFillLayers = []
+    this.boundaryGeojson = null
+    this.defaultCenter = [-114.0719, 51.0447]
+    this.defaultZoom = 11
 
     this.map = new maplibregl.Map({
       container: this.el,
@@ -74,14 +77,31 @@ const MapHook = {
               },
             })
 
-            // Add click handler for Community Boundaries polygons
+            // Store GeoJSON and add click handler for Community Boundaries polygons
             if (layer.name === "Community Boundaries") {
+              this.boundaryGeojson = layer.geojson
               this.boundaryFillLayers.push(fillId)
               this.map.on("click", fillId, (e) => {
                 if (e.features && e.features.length > 0) {
-                  const props = e.features[0].properties
+                  const feature = e.features[0]
+                  const props = feature.properties
                   this.pushEvent("boundary_clicked", { name: props.name || "" })
                   e.originalEvent.stopPropagation()
+
+                  // Zoom to the clicked boundary
+                  const bounds = new maplibregl.LngLatBounds()
+                  const coords = feature.geometry.coordinates
+                  const flatten = (arr) => {
+                    if (typeof arr[0] === "number") {
+                      bounds.extend(arr)
+                    } else {
+                      arr.forEach(flatten)
+                    }
+                  }
+                  flatten(coords)
+                  if (!bounds.isEmpty()) {
+                    this.map.fitBounds(bounds, { padding: 60, duration: 800 })
+                  }
                 }
               })
               this.map.on("mouseenter", fillId, () => {
@@ -200,6 +220,77 @@ const MapHook = {
         this.map.on("mouseleave", "listing-points", () => {
           this.map.getCanvas().style.cursor = ""
         })
+      }
+    })
+
+    this.handleEvent("highlight_boundary", ({ name }) => {
+      this.boundaryFillLayers.forEach((fillId) => {
+        const strokeId = fillId.replace("-fill", "-stroke")
+
+        if (name) {
+          const match = ["==", ["downcase", ["get", "name"]], name.toLowerCase()]
+          this.map.setPaintProperty(fillId, "fill-color", [
+            "case",
+            match,
+            "#ff6600",
+            "#0088aa",
+          ])
+          this.map.setPaintProperty(fillId, "fill-opacity", [
+            "case",
+            match,
+            0.35,
+            0.15,
+          ])
+          this.map.setPaintProperty(strokeId, "line-color", [
+            "case",
+            match,
+            "#ff6600",
+            "#0088aa",
+          ])
+          this.map.setPaintProperty(strokeId, "line-width", [
+            "case",
+            match,
+            3,
+            1.5,
+          ])
+        } else {
+          this.map.setPaintProperty(fillId, "fill-color", "#0088aa")
+          this.map.setPaintProperty(fillId, "fill-opacity", 0.15)
+          this.map.setPaintProperty(strokeId, "line-color", "#0088aa")
+          this.map.setPaintProperty(strokeId, "line-width", 1.5)
+          this.map.flyTo({
+            center: this.defaultCenter,
+            zoom: this.defaultZoom,
+            duration: 800,
+          })
+        }
+      })
+    })
+
+    this.handleEvent("fly_to_boundary", ({ name }) => {
+      if (!name || !this.boundaryGeojson) return
+
+      const features = this.boundaryGeojson.features || []
+      const feature = features.find(
+        (f) =>
+          f.properties &&
+          f.properties.name &&
+          f.properties.name.toLowerCase() === name.toLowerCase()
+      )
+
+      if (feature) {
+        const bounds = new maplibregl.LngLatBounds()
+        const flatten = (arr) => {
+          if (typeof arr[0] === "number") {
+            bounds.extend(arr)
+          } else {
+            arr.forEach(flatten)
+          }
+        }
+        flatten(feature.geometry.coordinates)
+        if (!bounds.isEmpty()) {
+          this.map.fitBounds(bounds, { padding: 60, duration: 800 })
+        }
       }
     })
 

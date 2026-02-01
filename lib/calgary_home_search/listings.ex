@@ -151,7 +151,7 @@ defmodule CalgaryHomeSearch.Listings do
     %Listing{}
     |> Listing.changeset(attrs)
     |> Repo.insert(
-      on_conflict: {:replace, [:price, :status, :updated_at]},
+      on_conflict: {:replace, [:price, :status, :lat, :lng, :updated_at]},
       conflict_target: {:unsafe_fragment, ~s<(listing_url) WHERE listing_url IS NOT NULL>}
     )
   end
@@ -215,6 +215,7 @@ defmodule CalgaryHomeSearch.Listings do
     |> Repo.aggregate(:avg, :price)
     |> case do
       nil -> nil
+      %Decimal{} = avg -> avg |> Decimal.round(0) |> Decimal.to_integer()
       avg -> round(avg)
     end
   end

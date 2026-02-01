@@ -10,9 +10,9 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayersTest do
       %{
         "type" => "Feature",
         "geometry" => %{
-          "type" => "Polygon",
+          "type" => "MultiPolygon",
           "coordinates" => [
-            [[-114.1, 51.05], [-114.09, 51.05], [-114.09, 51.06], [-114.1, 51.05]]
+            [[[-114.1, 51.05], [-114.09, 51.05], [-114.09, 51.06], [-114.1, 51.05]]]
           ]
         },
         "properties" => %{"name" => "Beltline", "class" => "RES"}
@@ -26,26 +26,24 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayersTest do
       %{
         "type" => "Feature",
         "geometry" => %{
-          "type" => "LineString",
-          "coordinates" => [[-114.07, 51.04], [-114.06, 51.05]]
+          "type" => "MultiLineString",
+          "coordinates" => [[[-114.07, 51.04], [-114.06, 51.05]]]
         },
-        "properties" => %{"pathway_name" => "Bow River Pathway"}
+        "properties" => %{"asset_cd" => "BOW001", "asset_type" => "Regional Pathway"}
       }
     ]
   }
 
-  @parks_bike_map_geojson %{
+  @parks_trails_geojson %{
     "type" => "FeatureCollection",
     "features" => [
       %{
         "type" => "Feature",
         "geometry" => %{
-          "type" => "Polygon",
-          "coordinates" => [
-            [[-114.08, 51.03], [-114.07, 51.03], [-114.07, 51.04], [-114.08, 51.03]]
-          ]
+          "type" => "MultiLineString",
+          "coordinates" => [[[-114.08, 51.03], [-114.07, 51.03], [-114.07, 51.04]]]
         },
-        "properties" => %{"park_name" => "Prince's Island Park"}
+        "properties" => %{"trail_name" => "Nose Hill Trail", "asset_type" => "Trail"}
       }
     ]
   }
@@ -53,14 +51,14 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayersTest do
   defp stub_all_layers_success do
     Req.Test.stub(SyncGeoLayers, fn conn ->
       cond do
-        String.contains?(conn.request_path, "ab7m-fwn6") ->
+        String.contains?(conn.request_path, "surr-xmvs") ->
           Req.Test.json(conn, @community_boundaries_geojson)
 
-        String.contains?(conn.request_path, "grtb-2v3j") ->
+        String.contains?(conn.request_path, "qndb-27qm") ->
           Req.Test.json(conn, @parks_pathways_geojson)
 
-        String.contains?(conn.request_path, "pypc-8664") ->
-          Req.Test.json(conn, @parks_bike_map_geojson)
+        String.contains?(conn.request_path, "tfmd-grpe") ->
+          Req.Test.json(conn, @parks_trails_geojson)
       end
     end)
   end
@@ -77,7 +75,7 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayersTest do
       assert length(layers) == 3
 
       layer_names = Enum.map(layers, & &1.name) |> Enum.sort()
-      assert layer_names == ["Community Boundaries", "Parks Pathways", "Parks and Bike Map"]
+      assert layer_names == ["Community Boundaries", "Parks Pathways", "Parks Trails"]
     end
 
     test "stores Community Boundaries with polygon type and valid GeoJSON" do
@@ -87,7 +85,7 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayersTest do
 
       layer = Repo.get_by!(Layer, name: "Community Boundaries")
       assert layer.layer_type == "polygon"
-      assert layer.source_url == "https://data.calgary.ca/resource/ab7m-fwn6.geojson"
+      assert layer.source_url =~ "surr-xmvs"
       assert layer.geojson["type"] == "FeatureCollection"
       assert length(layer.geojson["features"]) > 0
       assert layer.fetched_at != nil
@@ -100,20 +98,20 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayersTest do
 
       layer = Repo.get_by!(Layer, name: "Parks Pathways")
       assert layer.layer_type == "line"
-      assert layer.source_url == "https://data.calgary.ca/resource/grtb-2v3j.geojson"
+      assert layer.source_url =~ "qndb-27qm"
       assert layer.geojson["type"] == "FeatureCollection"
       assert length(layer.geojson["features"]) > 0
       assert layer.fetched_at != nil
     end
 
-    test "stores Parks and Bike Map with polygon type and valid GeoJSON" do
+    test "stores Parks Trails with line type and valid GeoJSON" do
       stub_all_layers_success()
 
       :ok = SyncGeoLayers.sync_all(req_options: req_options())
 
-      layer = Repo.get_by!(Layer, name: "Parks and Bike Map")
-      assert layer.layer_type == "polygon"
-      assert layer.source_url == "https://data.calgary.ca/resource/pypc-8664.geojson"
+      layer = Repo.get_by!(Layer, name: "Parks Trails")
+      assert layer.layer_type == "line"
+      assert layer.source_url =~ "tfmd-grpe"
       assert layer.geojson["type"] == "FeatureCollection"
       assert length(layer.geojson["features"]) > 0
       assert layer.fetched_at != nil
@@ -178,14 +176,14 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayersTest do
     test "handles HTTP error for one layer without crashing" do
       Req.Test.stub(SyncGeoLayers, fn conn ->
         cond do
-          String.contains?(conn.request_path, "ab7m-fwn6") ->
+          String.contains?(conn.request_path, "surr-xmvs") ->
             Req.Test.json(conn, @community_boundaries_geojson)
 
-          String.contains?(conn.request_path, "grtb-2v3j") ->
+          String.contains?(conn.request_path, "qndb-27qm") ->
             Plug.Conn.send_resp(conn, 500, "Internal Server Error")
 
-          String.contains?(conn.request_path, "pypc-8664") ->
-            Req.Test.json(conn, @parks_bike_map_geojson)
+          String.contains?(conn.request_path, "tfmd-grpe") ->
+            Req.Test.json(conn, @parks_trails_geojson)
         end
       end)
 
@@ -196,7 +194,7 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayersTest do
       # Only 2 layers stored (the failed one is skipped)
       assert length(layers) == 2
       layer_names = Enum.map(layers, & &1.name) |> Enum.sort()
-      assert layer_names == ["Community Boundaries", "Parks and Bike Map"]
+      assert layer_names == ["Community Boundaries", "Parks Trails"]
     end
 
     test "geojson data preserves feature structure" do
@@ -207,19 +205,19 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayersTest do
       community = Repo.get_by!(Layer, name: "Community Boundaries")
       [feature | _] = community.geojson["features"]
       assert feature["type"] == "Feature"
-      assert feature["geometry"]["type"] == "Polygon"
+      assert feature["geometry"]["type"] == "MultiPolygon"
       assert is_list(feature["geometry"]["coordinates"])
       assert feature["properties"]["name"] == "Beltline"
 
       pathways = Repo.get_by!(Layer, name: "Parks Pathways")
       [feature | _] = pathways.geojson["features"]
-      assert feature["geometry"]["type"] == "LineString"
+      assert feature["geometry"]["type"] == "MultiLineString"
       assert is_list(feature["geometry"]["coordinates"])
 
-      parks = Repo.get_by!(Layer, name: "Parks and Bike Map")
-      [feature | _] = parks.geojson["features"]
-      assert feature["geometry"]["type"] == "Polygon"
-      assert feature["properties"]["park_name"] == "Prince's Island Park"
+      trails = Repo.get_by!(Layer, name: "Parks Trails")
+      [feature | _] = trails.geojson["features"]
+      assert feature["geometry"]["type"] == "MultiLineString"
+      assert feature["properties"]["trail_name"] == "Nose Hill Trail"
     end
   end
 

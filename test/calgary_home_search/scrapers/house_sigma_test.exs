@@ -36,12 +36,102 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
 
   @valid_config [email: "test@example.com", password: "secret123"]
 
+  # Stub helper that routes responses by request path.
+  # Accepts keyword options to customise individual endpoint behaviours.
+  defp stub_api(opts \\ []) do
+    access_token_resp = Keyword.get(opts, :access_token, :success)
+    signin_resp = Keyword.get(opts, :signin, :success)
+    listing_resp = Keyword.get(opts, :listing, :empty)
+
+    Req.Test.stub(HouseSigma, fn conn ->
+      case conn.request_path do
+        "/bkv2/api/init/accesstoken/new" ->
+          handle_access_token(conn, access_token_resp)
+
+        "/bkv2/api/init/app" ->
+          Req.Test.json(conn, %{"status" => true, "data" => %{}})
+
+        "/bkv2/api/auth/user/signin" ->
+          handle_signin(conn, signin_resp)
+
+        "/bkv2/api/search/mapsearchv3/listing" ->
+          handle_listing_search(conn, listing_resp)
+
+        _ ->
+          Plug.Conn.send_resp(conn, 404, "Not Found")
+      end
+    end)
+  end
+
+  defp handle_access_token(conn, :success) do
+    Req.Test.json(conn, %{
+      "status" => true,
+      "data" => %{"access_token" => "test_access_token_xyz"}
+    })
+  end
+
+  defp handle_access_token(conn, :missing_token) do
+    Req.Test.json(conn, %{"status" => true, "data" => %{}})
+  end
+
+  defp handle_access_token(conn, :api_error) do
+    Req.Test.json(conn, %{
+      "status" => false,
+      "error" => %{"code" => 1001, "message" => "Token generation failed"}
+    })
+  end
+
+  defp handle_access_token(conn, {:http_error, status}) do
+    Plug.Conn.send_resp(conn, status, "Error")
+  end
+
+  defp handle_signin(conn, :success) do
+    Req.Test.json(conn, %{
+      "status" => true,
+      "data" => %{"user_id" => "u123", "name" => "Test User"}
+    })
+  end
+
+  defp handle_signin(conn, :wrong_password) do
+    Req.Test.json(conn, %{
+      "status" => false,
+      "error" => %{"code" => 2001, "message" => "Wrong password"}
+    })
+  end
+
+  defp handle_signin(conn, {:http_error, status}) do
+    Plug.Conn.send_resp(conn, status, "Error")
+  end
+
+  defp handle_listing_search(conn, :empty) do
+    Req.Test.json(conn, %{"status" => true, "data" => %{"list" => []}})
+  end
+
+  defp handle_listing_search(conn, {:clusters, clusters}) do
+    Req.Test.json(conn, %{"status" => true, "data" => %{"list" => clusters}})
+  end
+
+  defp handle_listing_search(conn, :api_error) do
+    Req.Test.json(conn, %{
+      "status" => false,
+      "error" => %{"code" => 4001, "message" => "Search failed"}
+    })
+  end
+
+  defp handle_listing_search(conn, {:http_error, status}) do
+    Plug.Conn.send_resp(conn, status, "Error")
+  end
+
+  # -------------------------------------------------------------------
+  # parse_listing/1
+  # -------------------------------------------------------------------
+
   describe "parse_listing/1" do
-    test "maps HouseSigma JSON fields to listing params" do
+    test "maps HouseSigma JSON fields to listing params with default active status" do
       assert {:ok, params} = HouseSigma.parse_listing(@sample_listing)
 
       assert params.address == "100 Stephen Ave SW, Calgary, AB"
-      assert params.price == 650_000
+      assert params.price == 680_000
       assert params.bedrooms == 3
       assert params.bathrooms == 2.5
       assert params.sqft == 1800
@@ -55,11 +145,25 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
       assert params.status == "active"
     end
 
+    test "uses sold_price when _status is sold" do
+      raw = Map.put(@sample_listing, "_status", "sold")
+      assert {:ok, params} = HouseSigma.parse_listing(raw)
+      assert params.price == 650_000
+      assert params.status == "sold"
+    end
+
+    test "uses list_price when _status is active" do
+      raw = Map.put(@sample_listing, "_status", "active")
+      assert {:ok, params} = HouseSigma.parse_listing(raw)
+      assert params.price == 680_000
+      assert params.status == "active"
+    end
+
     test "handles numeric (non-string) values" do
       assert {:ok, params} = HouseSigma.parse_listing(@sample_listing_2)
 
       assert params.address == "200 4th Ave SW, Calgary, AB"
-      assert params.price == 520_000
+      assert params.price == 540_000
       assert params.bedrooms == 4
       assert params.bathrooms == 3.0
       assert params.sqft == 2200
@@ -67,8 +171,14 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
       assert params.lng == -114.0734
     end
 
-    test "falls back to list_price when sold_price is nil" do
-      raw = %{@sample_listing | "sold_price" => nil}
+    test "falls back to sold_price when list_price is nil for active status" do
+      raw = %{@sample_listing | "list_price" => nil}
+      assert {:ok, params} = HouseSigma.parse_listing(raw)
+      assert params.price == 650_000
+    end
+
+    test "falls back to list_price when sold_price is nil for sold status" do
+      raw = @sample_listing |> Map.put("_status", "sold") |> Map.put("sold_price", nil)
       assert {:ok, params} = HouseSigma.parse_listing(raw)
       assert params.price == 680_000
     end
@@ -124,22 +234,19 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
     end
 
     test "handles float price values" do
-      raw = %{@sample_listing | "sold_price" => 650_000.50}
+      raw = %{@sample_listing | "list_price" => 650_000.50}
       assert {:ok, params} = HouseSigma.parse_listing(raw)
       assert params.price == 650_001
     end
   end
 
+  # -------------------------------------------------------------------
+  # login/1
+  # -------------------------------------------------------------------
+
   describe "login/1" do
-    test "successful login returns session with token and cookies" do
-      Req.Test.stub(HouseSigma, fn conn ->
-        conn
-        |> Plug.Conn.put_resp_header("set-cookie", "session_id=abc123; Path=/; HttpOnly")
-        |> Req.Test.json(%{
-          "err_code" => 0,
-          "data" => %{"token" => "test_token_xyz"}
-        })
-      end)
+    test "successful login with credentials returns session with access_token and user" do
+      stub_api(signin: :success)
 
       assert {:ok, session} =
                HouseSigma.login(
@@ -147,116 +254,129 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
                  req_options: [plug: {Req.Test, HouseSigma}]
                )
 
-      assert session.token == "test_token_xyz"
-      assert is_binary(session.cookies)
+      assert session.access_token == "test_access_token_xyz"
+      assert is_map(session.user)
     end
 
-    test "login with error code returns error" do
-      Req.Test.stub(HouseSigma, fn conn ->
-        Req.Test.json(conn, %{
-          "err_code" => 1001,
-          "err_msg" => "Invalid credentials",
-          "data" => %{}
-        })
-      end)
+    test "login without credentials returns session with access_token only" do
+      stub_api()
 
-      assert {:error, {:login_error, "Invalid credentials"}} =
+      assert {:ok, session} =
+               HouseSigma.login(
+                 config: [email: nil, password: nil],
+                 req_options: [plug: {Req.Test, HouseSigma}]
+               )
+
+      assert session.access_token == "test_access_token_xyz"
+      refute Map.has_key?(session, :user)
+    end
+
+    test "login with empty credentials returns session with access_token only" do
+      stub_api()
+
+      assert {:ok, session} =
+               HouseSigma.login(
+                 config: [email: "", password: ""],
+                 req_options: [plug: {Req.Test, HouseSigma}]
+               )
+
+      assert session.access_token == "test_access_token_xyz"
+      refute Map.has_key?(session, :user)
+    end
+
+    test "login falls back to access_token when signin fails" do
+      stub_api(signin: :wrong_password)
+
+      assert {:ok, session} =
+               HouseSigma.login(
+                 config: @valid_config,
+                 req_options: [plug: {Req.Test, HouseSigma}]
+               )
+
+      assert session.access_token == "test_access_token_xyz"
+      refute Map.has_key?(session, :user)
+    end
+
+    test "login returns error when access token response is missing token" do
+      stub_api(access_token: :missing_token)
+
+      assert {:error, :no_access_token} =
                HouseSigma.login(
                  config: @valid_config,
                  req_options: [plug: {Req.Test, HouseSigma}]
                )
     end
 
-    test "login with HTTP failure returns error" do
-      Req.Test.stub(HouseSigma, fn conn ->
-        Plug.Conn.send_resp(conn, 500, "Internal Server Error")
-      end)
+    test "login returns error when access token API fails" do
+      stub_api(access_token: :api_error)
 
-      assert {:error, {:login_failed, 500}} =
+      assert {:error, {:access_token_failed, _}} =
                HouseSigma.login(
                  config: @valid_config,
                  req_options: [plug: {Req.Test, HouseSigma}]
                )
     end
 
-    test "login with unexpected response format returns error" do
-      Req.Test.stub(HouseSigma, fn conn ->
-        Req.Test.json(conn, %{"unexpected" => "format"})
-      end)
+    test "login returns error when access token HTTP request fails" do
+      stub_api(access_token: {:http_error, 500})
 
-      assert {:error, :unexpected_response} =
+      assert {:error, {:unexpected_status, 500}} =
                HouseSigma.login(
                  config: @valid_config,
                  req_options: [plug: {Req.Test, HouseSigma}]
                )
-    end
-
-    test "missing email returns no_credentials error" do
-      assert {:error, :no_credentials} =
-               HouseSigma.login(config: [email: nil, password: "secret123"])
-    end
-
-    test "empty email returns no_credentials error" do
-      assert {:error, :no_credentials} =
-               HouseSigma.login(config: [email: "", password: "secret123"])
-    end
-
-    test "missing password returns no_credentials error" do
-      assert {:error, :no_credentials} =
-               HouseSigma.login(config: [email: "test@example.com", password: nil])
-    end
-
-    test "empty password returns no_credentials error" do
-      assert {:error, :no_credentials} =
-               HouseSigma.login(config: [email: "test@example.com", password: ""])
     end
   end
 
+  # -------------------------------------------------------------------
+  # session_headers/1
+  # -------------------------------------------------------------------
+
+  describe "session_headers/1" do
+    test "builds headers with Bearer auth for valid session" do
+      session = %{access_token: "my_token"}
+      headers = HouseSigma.session_headers(session)
+
+      assert {"authorization", "Bearer my_token"} in headers
+      assert {"user-agent", _} = List.keyfind(headers, "user-agent", 0)
+      assert {"HS-Client-Type", "desktop_v7"} in headers
+    end
+
+    test "returns base headers for non-session map" do
+      headers = HouseSigma.session_headers(%{})
+
+      assert {"user-agent", _} = List.keyfind(headers, "user-agent", 0)
+      assert {"HS-Client-Type", "desktop_v7"} in headers
+      refute List.keyfind(headers, "authorization", 0)
+    end
+  end
+
+  # -------------------------------------------------------------------
+  # fetch_listings/1
+  # -------------------------------------------------------------------
+
   describe "fetch_listings/1" do
-    test "fetches and paginates through all pages" do
-      # Use a counter to track which request is being made (login vs page 1 vs page 2)
-      counter = :counters.new(1, [:atomics])
+    test "returns empty list when no clusters found" do
+      stub_api(listing: :empty)
 
-      Req.Test.stub(HouseSigma, fn conn ->
-        :counters.add(counter, 1, 1)
-        request_num = :counters.get(counter, 1)
+      assert {:ok, []} =
+               HouseSigma.fetch_listings(
+                 config: @valid_config,
+                 req_options: [plug: {Req.Test, HouseSigma}],
+                 rate_limit_ms: 0
+               )
+    end
 
-        {:ok, body, conn} = Plug.Conn.read_body(conn)
-        params = Jason.decode!(body)
+    test "fetches listing clusters and returns stubs with cluster coordinates" do
+      clusters = [
+        %{
+          "count" => 2,
+          "ids" => ["id1", "id2"],
+          "location" => %{"lat" => 51.04, "lon" => -114.07}
+        }
+      ]
 
-        case request_num do
-          # First request is login
-          1 ->
-            conn
-            |> Plug.Conn.put_resp_header("set-cookie", "sid=test; Path=/")
-            |> Req.Test.json(%{
-              "err_code" => 0,
-              "data" => %{"token" => "test_token"}
-            })
-
-          # Second request is page 1 of listings
-          2 ->
-            assert params["page_num"] == 1
-
-            Req.Test.json(conn, %{
-              "data" => %{
-                "list" => [@sample_listing],
-                "total_count" => 100
-              }
-            })
-
-          # Third request is page 2 of listings
-          3 ->
-            assert params["page_num"] == 2
-
-            Req.Test.json(conn, %{
-              "data" => %{
-                "list" => [@sample_listing_2],
-                "total_count" => 100
-              }
-            })
-        end
-      end)
+      stub_api(listing: {:clusters, clusters})
 
       assert {:ok, results} =
                HouseSigma.fetch_listings(
@@ -266,35 +386,21 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
                )
 
       assert length(results) == 2
-      assert Enum.at(results, 0)["id_listing"] == "abc123"
-      assert Enum.at(results, 1)["id_listing"] == "def456"
+      assert Enum.all?(results, &(&1["_status"] == "active"))
+      assert Enum.map(results, & &1["id_listing"]) |> Enum.sort() == ["id1", "id2"]
+
+      # Stubs inherit approximate coordinates from the cluster location
+      assert Enum.all?(results, &(&1["lat"] == 51.04))
+      assert Enum.all?(results, &(&1["lng"] == -114.07))
     end
 
-    test "handles single page of results" do
-      counter = :counters.new(1, [:atomics])
+    test "handles multiple clusters with multiple IDs" do
+      clusters = [
+        %{"count" => 2, "ids" => ["id1", "id2"], "location" => %{"lat" => 51.04, "lon" => -114.07}},
+        %{"count" => 1, "ids" => ["id3"], "location" => %{"lat" => 51.05, "lon" => -114.08}}
+      ]
 
-      Req.Test.stub(HouseSigma, fn conn ->
-        :counters.add(counter, 1, 1)
-        request_num = :counters.get(counter, 1)
-
-        case request_num do
-          1 ->
-            conn
-            |> Plug.Conn.put_resp_header("set-cookie", "sid=test; Path=/")
-            |> Req.Test.json(%{
-              "err_code" => 0,
-              "data" => %{"token" => "test_token"}
-            })
-
-          2 ->
-            Req.Test.json(conn, %{
-              "data" => %{
-                "list" => [@sample_listing],
-                "total_count" => 1
-              }
-            })
-        end
-      end)
+      stub_api(listing: {:clusters, clusters})
 
       assert {:ok, results} =
                HouseSigma.fetch_listings(
@@ -303,19 +409,21 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
                  rate_limit_ms: 0
                )
 
-      assert length(results) == 1
+      assert length(results) == 3
+      ids = Enum.map(results, & &1["id_listing"]) |> Enum.sort()
+      assert ids == ["id1", "id2", "id3"]
+
+      # Each stub gets coordinates from its own cluster
+      coords = Map.new(results, fn r -> {r["id_listing"], {r["lat"], r["lng"]}} end)
+      assert coords["id1"] == {51.04, -114.07}
+      assert coords["id2"] == {51.04, -114.07}
+      assert coords["id3"] == {51.05, -114.08}
     end
 
-    test "returns error when login fails" do
-      Req.Test.stub(HouseSigma, fn conn ->
-        Req.Test.json(conn, %{
-          "err_code" => 1001,
-          "err_msg" => "Invalid credentials",
-          "data" => %{}
-        })
-      end)
+    test "returns error when listing search returns API error" do
+      stub_api(listing: :api_error)
 
-      assert {:error, {:login_error, "Invalid credentials"}} =
+      assert {:error, {:api_error, 4001, "Search failed"}} =
                HouseSigma.fetch_listings(
                  config: @valid_config,
                  req_options: [plug: {Req.Test, HouseSigma}],
@@ -323,43 +431,32 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
                )
     end
 
-    test "returns error when credentials are missing" do
-      assert {:error, :no_credentials} =
-               HouseSigma.fetch_listings(config: [email: nil, password: nil])
+    test "returns error when access token fails" do
+      stub_api(access_token: :api_error)
+
+      assert {:error, _} =
+               HouseSigma.fetch_listings(
+                 config: @valid_config,
+                 req_options: [plug: {Req.Test, HouseSigma}],
+                 rate_limit_ms: 0
+               )
+    end
+
+    test "returns error when listing HTTP request fails" do
+      stub_api(listing: {:http_error, 500})
+
+      assert {:error, {:unexpected_status, 500}} =
+               HouseSigma.fetch_listings(
+                 config: @valid_config,
+                 req_options: [plug: {Req.Test, HouseSigma}],
+                 rate_limit_ms: 0
+               )
     end
   end
 
-  describe "session_headers/1" do
-    test "builds headers with token and cookies" do
-      session = %{token: "my_token", cookies: "sid=abc; uid=xyz"}
-      headers = HouseSigma.session_headers(session)
-
-      assert {"authorization", "Bearer my_token"} in headers
-      assert {"cookie", "sid=abc; uid=xyz"} in headers
-      assert {"user-agent", _} = List.keyfind(headers, "user-agent", 0)
-    end
-
-    test "omits cookie header when cookies are empty" do
-      session = %{token: "my_token", cookies: ""}
-      headers = HouseSigma.session_headers(session)
-
-      assert {"authorization", "Bearer my_token"} in headers
-      refute List.keyfind(headers, "cookie", 0)
-    end
-
-    test "omits authorization header when token is nil" do
-      session = %{token: nil, cookies: "sid=abc"}
-      headers = HouseSigma.session_headers(session)
-
-      assert {"cookie", "sid=abc"} in headers
-      refute List.keyfind(headers, "authorization", 0)
-    end
-
-    test "returns minimal headers for non-session map" do
-      headers = HouseSigma.session_headers(%{})
-      assert {"user-agent", _} = List.keyfind(headers, "user-agent", 0)
-    end
-  end
+  # -------------------------------------------------------------------
+  # upsert integration
+  # -------------------------------------------------------------------
 
   describe "upsert logic" do
     test "parsed HouseSigma listing can be upserted" do
@@ -367,7 +464,7 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
       assert {:ok, listing} = Listings.upsert_listing(parsed)
 
       assert listing.address == "100 Stephen Ave SW, Calgary, AB"
-      assert listing.price == 650_000
+      assert listing.price == 680_000
       assert listing.listing_source == "house_sigma"
     end
 

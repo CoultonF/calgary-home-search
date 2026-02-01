@@ -15,18 +15,18 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayers do
   @layers [
     %{
       name: "Community Boundaries",
-      source_url: "https://data.calgary.ca/resource/ab7m-fwn6.geojson",
+      source_url: "https://data.calgary.ca/resource/surr-xmvs.geojson?$limit=50000",
       layer_type: "polygon"
     },
     %{
       name: "Parks Pathways",
-      source_url: "https://data.calgary.ca/resource/grtb-2v3j.geojson",
+      source_url: "https://data.calgary.ca/resource/qndb-27qm.geojson?$limit=50000",
       layer_type: "line"
     },
     %{
-      name: "Parks and Bike Map",
-      source_url: "https://data.calgary.ca/resource/pypc-8664.geojson",
-      layer_type: "polygon"
+      name: "Parks Trails",
+      source_url: "https://data.calgary.ca/resource/tfmd-grpe.geojson?$limit=50000",
+      layer_type: "line"
     }
   ]
 
@@ -41,7 +41,21 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayers do
   def sync_all(opts \\ []) do
     req_options = Keyword.get(opts, :req_options, [])
     Enum.each(@layers, &sync_layer(&1, req_options))
+    cleanup_stale_layers()
     :ok
+  end
+
+  defp cleanup_stale_layers do
+    expected_names = Enum.map(@layers, & &1.name)
+
+    import Ecto.Query
+    stale = from(l in Layer, where: l.name not in ^expected_names)
+
+    {count, _} = Repo.delete_all(stale)
+
+    if count > 0 do
+      Logger.info("Removed #{count} stale geo layer(s)")
+    end
   end
 
   defp sync_layer(%{name: name, source_url: url, layer_type: type}, req_options) do

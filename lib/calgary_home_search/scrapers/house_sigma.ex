@@ -2,7 +2,7 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
   @moduledoc """
   Scraper adapter for HouseSigma listings.
 
-  Uses Req for HTTP requests to interact with HouseSigma's web API.
+  Uses Req for HTTP requests to interact with HouseSigma's web API (v5).
   Requires authentication via email/password to access listing data.
 
   ## Configuration
@@ -12,28 +12,28 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
     - `HOUSE_SIGMA_EMAIL` — HouseSigma account email
     - `HOUSE_SIGMA_PASSWORD` — HouseSigma account password
 
-  ## Discovered Endpoints
+  ## API Flow
 
-  - Login: `POST https://housesigma.com/bkv2/api/member/login`
-    - Body: JSON `{"email": "...", "password": "...", "app_id": "web"}`
-    - Returns JSON with session token in `data.token` and sets session cookies
-  - Listings: `POST https://housesigma.com/bkv2/api/soldlisting/list`
-    - Body: JSON with `community_id_list`, `house_type`, `price_min`/`price_max`, etc.
-    - Returns JSON with `data.list` array of listing objects and `data.total_count`
+  1. `POST /init/accesstoken/new` — obtain anonymous access token
+  2. `POST /init/app` — initialize session with province
+  3. `POST /auth/user/signin` — authenticate with credentials + access token
+  4. `POST /search/mapsearchv3/listing` — fetch map listing pins by area
 
   ## Session Management
 
-  The adapter authenticates once per scrape run via `login/1`, which returns
-  a session map containing cookies and token. This session is passed to
-  subsequent API requests to maintain authentication state.
+  The adapter obtains an access token, optionally signs in with credentials,
+  then uses the token for subsequent listing API requests.
   """
 
   @behaviour CalgaryHomeSearch.Scrapers.Scraper
 
   require Logger
 
-  @login_url "https://housesigma.com/bkv2/api/member/login"
-  @listings_url "https://housesigma.com/bkv2/api/soldlisting/list"
+  @api_base "https://housesigma.com/bkv2/api"
+  @access_token_url "#{@api_base}/init/accesstoken/new"
+  @init_app_url "#{@api_base}/init/app"
+  @signin_url "#{@api_base}/auth/user/signin"
+  @listing_url "#{@api_base}/search/mapsearchv3/listing"
   @user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
   # Calgary bounding box for HouseSigma
@@ -42,149 +42,159 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
   @calgary_lng_min -114.32
   @calgary_lng_max -113.86
 
-  @records_per_page 50
+  @api_salt "ZckdTeV3kGyZd80q"
   @rate_limit_ms 2_000
 
   @doc """
-  Authenticates with HouseSigma and returns a session map.
+  Obtains an access token and optionally signs in with credentials.
 
-  Reads credentials from application config (sourced from env vars).
+  The access token is always obtained first (anonymous). If email/password
+  are configured, a signin is attempted to get a full session.
 
   Returns:
-    - `{:ok, session}` — session map with `:cookies` and `:token` keys
-    - `{:error, :no_credentials}` — if email or password is not configured
-    - `{:error, reason}` — if login request fails
+    - `{:ok, session}` — session map with `:access_token` key
+    - `{:error, reason}` — if access token or login fails
   """
   @spec login(keyword()) :: {:ok, map()} | {:error, term()}
   def login(opts \\ []) do
-    config = Keyword.get(opts, :config, default_config())
-    email = Keyword.get(config, :email)
-    password = Keyword.get(config, :password)
+    req_options = Keyword.get(opts, :req_options, [])
 
-    cond do
-      is_nil(email) or email == "" ->
-        Logger.warning("HouseSigma: HOUSE_SIGMA_EMAIL is not configured, skipping login")
-        {:error, :no_credentials}
+    with {:ok, access_token} <- get_access_token(req_options) do
+      # Initialize the app session with AB province
+      init_app(access_token, req_options)
 
-      is_nil(password) or password == "" ->
-        Logger.warning("HouseSigma: HOUSE_SIGMA_PASSWORD is not configured, skipping login")
-        {:error, :no_credentials}
+      config = Keyword.get(opts, :config, default_config())
+      email = Keyword.get(config, :email)
+      password = Keyword.get(config, :password)
 
-      true ->
-        do_login(email, password, opts)
+      if valid_credential?(email) and valid_credential?(password) do
+        case do_signin(email, password, access_token, req_options) do
+          {:ok, session} ->
+            {:ok, session}
+
+          {:error, reason} ->
+            Logger.warning(
+              "HouseSigma: Signin failed (#{inspect(reason)}), continuing with access token only"
+            )
+
+            {:ok, %{access_token: access_token}}
+        end
+      else
+        Logger.info("HouseSigma: No credentials configured, using access token only")
+        {:ok, %{access_token: access_token}}
+      end
     end
   end
 
-  defp do_login(email, password, opts) do
-    req_options = Keyword.get(opts, :req_options, [])
+  defp valid_credential?(val), do: is_binary(val) and val != ""
 
+  defp get_access_token(req_options) do
+    req_opts =
+      Keyword.merge(
+        [
+          json: %{},
+          headers: base_headers(),
+          receive_timeout: 15_000
+        ],
+        req_options
+      )
+
+    case Req.post(@access_token_url, req_opts) do
+      {:ok, %Req.Response{status: 200, body: %{"status" => true, "data" => data}}} ->
+        token = Map.get(data, "access_token")
+
+        if token do
+          Logger.info("HouseSigma: Access token obtained")
+          {:ok, token}
+        else
+          Logger.error("HouseSigma: Access token response missing token")
+          {:error, :no_access_token}
+        end
+
+      {:ok, %Req.Response{status: 200, body: body}} ->
+        error = get_in(body, ["error", "message"]) || "unknown"
+        Logger.error("HouseSigma: Access token failed: #{error}")
+        {:error, {:access_token_failed, error}}
+
+      {:ok, %Req.Response{status: status}} ->
+        {:error, {:unexpected_status, status}}
+
+      {:error, reason} ->
+        Logger.error("HouseSigma: Access token request failed: #{inspect(reason)}")
+        {:error, {:request_failed, reason}}
+    end
+  end
+
+  defp init_app(access_token, req_options) do
+    req_opts =
+      Keyword.merge(
+        [
+          json: %{"lang" => "en_US", "province" => "AB"},
+          headers: auth_headers(access_token),
+          receive_timeout: 15_000
+        ],
+        req_options
+      )
+
+    case Req.post(@init_app_url, req_opts) do
+      {:ok, %Req.Response{status: 200}} ->
+        :ok
+
+      _ ->
+        Logger.warning("HouseSigma: init/app call failed, continuing anyway")
+        :ok
+    end
+  end
+
+  defp do_signin(email, password, access_token, req_options) do
     body = %{
       "email" => email,
-      "password" => password,
-      "app_id" => "web"
+      "pass" => password,
+      "login_type" => "normal",
+      "token" => access_token
     }
 
     req_opts =
       Keyword.merge(
         [
           json: body,
-          headers: [
-            {"user-agent", @user_agent},
-            {"content-type", "application/json"},
-            {"origin", "https://housesigma.com"},
-            {"referer", "https://housesigma.com/"}
-          ],
+          headers: auth_headers(access_token),
           receive_timeout: 15_000,
           redirect: false
         ],
         req_options
       )
 
-    case Req.post(@login_url, req_opts) do
-      {:ok, %Req.Response{status: 200, body: body, headers: headers}} ->
-        parse_login_response(body, headers)
+    case Req.post(@signin_url, req_opts) do
+      {:ok, %Req.Response{status: 200, body: %{"status" => true, "data" => data}}}
+      when is_map(data) ->
+        Logger.info("HouseSigma: Signin successful")
+        {:ok, %{access_token: access_token, user: data}}
+
+      {:ok, %Req.Response{status: 200, body: body}} ->
+        error_msg = get_in(body, ["error", "message"]) || "unknown"
+        Logger.error("HouseSigma: Signin error: #{error_msg}")
+        {:error, {:signin_error, error_msg}}
 
       {:ok, %Req.Response{status: status, body: body}} ->
-        Logger.error("HouseSigma: Login failed with status #{status}: #{inspect(body)}")
-        {:error, {:login_failed, status}}
+        Logger.error("HouseSigma: Signin failed with status #{status}: #{inspect(body)}")
+        {:error, {:signin_failed, status}}
 
       {:error, reason} ->
-        Logger.error("HouseSigma: Login request failed: #{inspect(reason)}")
+        Logger.error("HouseSigma: Signin request failed: #{inspect(reason)}")
         {:error, {:request_failed, reason}}
     end
   end
 
-  defp parse_login_response(%{"data" => data} = body, headers) when is_map(data) do
-    error_code = Map.get(body, "err_code", 0)
-
-    if error_code == 0 do
-      token = Map.get(data, "token")
-      cookies = extract_cookies(headers)
-
-      session = %{
-        token: token,
-        cookies: cookies
-      }
-
-      Logger.info("HouseSigma: Login successful")
-      {:ok, session}
-    else
-      error_msg = Map.get(body, "err_msg", "Unknown error")
-      Logger.error("HouseSigma: Login returned error: #{error_msg} (code: #{error_code})")
-      {:error, {:login_error, error_msg}}
-    end
-  end
-
-  defp parse_login_response(body, _headers) do
-    Logger.error("HouseSigma: Unexpected login response format: #{inspect(body)}")
-    {:error, :unexpected_response}
-  end
-
-  defp extract_cookies(headers) do
-    headers
-    |> Enum.filter(fn {name, _value} -> String.downcase(name) == "set-cookie" end)
-    |> Enum.flat_map(fn {_name, values} ->
-      values
-      |> List.wrap()
-      |> Enum.map(fn cookie_str ->
-        cookie_str
-        |> String.split(";")
-        |> List.first("")
-        |> String.trim()
-      end)
-    end)
-    |> Enum.reject(&(&1 == ""))
-    |> Enum.join("; ")
-  end
-
   @doc """
-  Builds Req options that apply session authentication to a request.
-
-  Adds the session cookie header and authorization token if present.
+  Builds request headers with Bearer authentication.
   """
   @spec session_headers(map()) :: [{String.t(), String.t()}]
-  def session_headers(%{token: token, cookies: cookies}) do
-    headers = [
-      {"user-agent", @user_agent},
-      {"origin", "https://housesigma.com"},
-      {"referer", "https://housesigma.com/"}
-    ]
-
-    headers =
-      if cookies != "" do
-        [{"cookie", cookies} | headers]
-      else
-        headers
-      end
-
-    if token do
-      [{"authorization", "Bearer #{token}"} | headers]
-    else
-      headers
-    end
+  def session_headers(%{access_token: token}) when is_binary(token) do
+    auth_headers(token)
   end
 
-  def session_headers(_), do: [{"user-agent", @user_agent}]
+  def session_headers(_), do: base_headers()
 
   @impl true
   def fetch_listings(opts \\ []) do
@@ -193,14 +203,22 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
     rate_limit_ms = Keyword.get(opts, :rate_limit_ms, @rate_limit_ms)
 
     with {:ok, session} <- login(opts) do
-      fetch_all_pages(session, req_options, rate_limit_ms)
+      fetch_listing_pins(session, req_options, rate_limit_ms)
     end
   end
 
   @impl true
   def parse_listing(raw) do
     address = build_address(raw)
-    price = parse_price(Map.get(raw, "sold_price") || Map.get(raw, "list_price"))
+    status = Map.get(raw, "_status", "active")
+
+    price =
+      if status == "sold" do
+        parse_price(Map.get(raw, "sold_price") || Map.get(raw, "list_price"))
+      else
+        parse_price(Map.get(raw, "list_price") || Map.get(raw, "sold_price"))
+      end
+
     bedrooms = parse_integer(Map.get(raw, "bedroom"))
     bathrooms = parse_float(Map.get(raw, "bathroom"))
     sqft = parse_sqft(Map.get(raw, "house_area"))
@@ -217,78 +235,96 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
        sqft: sqft,
        listing_url: listing_url,
        listing_source: "house_sigma",
-       status: "active",
+       status: status,
        lat: lat,
        lng: lng
      }}
   end
 
+  # --- Private: headers ---
+
+  defp base_headers do
+    [
+      {"user-agent", @user_agent},
+      {"origin", "https://housesigma.com"},
+      {"referer", "https://housesigma.com/"},
+      {"HS-Client-Type", "desktop_v7"},
+      {"HS-Client-Version", "7.21.152"}
+    ]
+  end
+
+  defp auth_headers(access_token) do
+    [
+      {"authorization", "Bearer #{access_token}"},
+      {"Hs-Current-URL", "https://housesigma.com/ab/calgary-real-estate/map"},
+      {"HS-Client-Latitude", "51.0447"},
+      {"HS-Client-Longitude", "-114.0719"}
+      | base_headers()
+    ]
+  end
+
   # --- Private: listing fetch helpers ---
 
-  defp fetch_all_pages(session, req_options, rate_limit_ms) do
-    case fetch_page(session, 1, req_options) do
-      {:ok, listings, total_count} ->
-        total_pages = ceil(total_count / @records_per_page)
-        Logger.info("HouseSigma: Page 1/#{total_pages} fetched, #{length(listings)} results")
-
-        remaining =
-          fetch_remaining_pages(session, 2, total_pages, req_options, rate_limit_ms)
-
-        {:ok, listings ++ remaining}
-
-      {:error, _reason} = error ->
-        error
-    end
-  end
-
-  defp fetch_remaining_pages(_session, start_page, total_pages, _req_options, _rate_limit_ms)
-       when start_page > total_pages do
-    []
-  end
-
-  defp fetch_remaining_pages(session, start_page, total_pages, req_options, rate_limit_ms) do
-    Enum.reduce(start_page..total_pages, [], fn page, acc ->
-      Process.sleep(rate_limit_ms)
-
-      case fetch_page(session, page, req_options) do
-        {:ok, listings, _total_count} ->
-          Logger.info(
-            "HouseSigma: Page #{page}/#{total_pages} fetched, #{length(listings)} results"
-          )
-
-          acc ++ listings
-
-        {:error, reason} ->
-          Logger.error("HouseSigma: Failed to fetch page #{page}: #{inspect(reason)}")
-          acc
-      end
-    end)
-  end
-
-  defp fetch_page(session, page, req_options) do
-    body = build_search_params(page)
+  defp fetch_listing_pins(session, req_options, rate_limit_ms) do
     headers = session_headers(session)
+    search_body = build_search_params()
 
     req_opts =
       Keyword.merge(
         [
-          json: body,
+          json: search_body,
           headers: headers,
           receive_timeout: 30_000
         ],
         req_options
       )
 
-    case Req.post(@listings_url, req_opts) do
-      {:ok, %Req.Response{status: 200, body: %{"data" => data}}} when is_map(data) ->
-        listings = Map.get(data, "list", [])
-        total_count = Map.get(data, "total_count", length(listings))
-        {:ok, listings, total_count}
+    case Req.post(@listing_url, req_opts) do
+      {:ok, %Req.Response{status: 200, body: %{"status" => true, "data" => data}}}
+      when is_map(data) ->
+        clusters = Map.get(data, "list", [])
 
-      {:ok, %Req.Response{status: 200, body: %{"err_code" => err_code, "err_msg" => err_msg}}}
-      when err_code != 0 ->
-        Logger.error("HouseSigma: API error #{err_code}: #{err_msg}")
-        {:error, {:api_error, err_code, err_msg}}
+        # Build a map of id => {lat, lng} from cluster locations so stubs
+        # inherit approximate coordinates when the detail endpoint fails.
+        id_coords =
+          clusters
+          |> Enum.flat_map(fn cluster ->
+            location = Map.get(cluster, "location", %{})
+            lat = Map.get(location, "lat")
+            lng = Map.get(location, "lon")
+
+            cluster
+            |> Map.get("ids", [])
+            |> Enum.map(fn id -> {id, {lat, lng}} end)
+          end)
+          |> Map.new()
+
+        all_ids = Map.keys(id_coords)
+        total_count = Enum.sum(Enum.map(clusters, & &1["count"]))
+
+        Logger.info(
+          "HouseSigma: Got #{length(clusters)} clusters with #{total_count} total listings, #{length(all_ids)} IDs"
+        )
+
+        if length(all_ids) > 0 do
+          # Fetch detailed listing data for each ID
+          fetch_listing_details(all_ids, id_coords, session, req_options, rate_limit_ms)
+        else
+          alert = Map.get(data, "alert_message", "")
+
+          if alert != "" do
+            Logger.warning("HouseSigma: #{alert}")
+          end
+
+          {:ok, []}
+        end
+
+      {:ok, %Req.Response{status: 200, body: body}} ->
+        error = get_in(body, ["error"]) || %{}
+        code = Map.get(error, "code", 0)
+        msg = Map.get(error, "message", "unknown")
+        Logger.error("HouseSigma: Listing search error #{code}: #{msg}")
+        {:error, {:api_error, code, msg}}
 
       {:ok, %Req.Response{status: status, body: body}} ->
         Logger.error("HouseSigma: Unexpected status #{status}: #{inspect(body)}")
@@ -300,25 +336,66 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
     end
   end
 
-  defp build_search_params(page) do
-    %{
+  defp fetch_listing_details(ids, id_coords, _session, _req_options, _rate_limit_ms) do
+    # The detail_v2 endpoint requires AES-CTR + RSA-OAEP encrypted requests.
+    # For now, return stubs with approximate coordinates from the cluster
+    # location. Each stub has enough data to place a marker on the map and
+    # link to the full listing on HouseSigma.
+    listings =
+      ids
+      |> Enum.map(fn id ->
+        {lat, lng} = Map.get(id_coords, id, {nil, nil})
+
+        %{
+          "id_listing" => id,
+          "_status" => "active",
+          "lat" => lat,
+          "lng" => lng
+        }
+      end)
+
+    Logger.info("HouseSigma: Created #{length(listings)} listing stubs from map pins")
+    {:ok, listings}
+  end
+
+  defp build_search_params do
+    params = %{
       "community_id_list" => [],
-      "house_type" => [],
-      "price_min" => 0,
-      "price_max" => 0,
-      "area" => %{
-        "lat_min" => @calgary_lat_min,
-        "lat_max" => @calgary_lat_max,
-        "lng_min" => @calgary_lng_min,
-        "lng_max" => @calgary_lng_max
-      },
-      "page_num" => page,
-      "page_size" => @records_per_page,
-      "province_id" => "AB",
-      "city_id" => "Calgary",
-      "type" => "list",
-      "app_id" => "web"
+      "house_type" => ["all"],
+      "lat1" => @calgary_lat_max,
+      "lon1" => @calgary_lng_max,
+      "lat2" => @calgary_lat_min,
+      "lon2" => @calgary_lng_min,
+      "zoom" => 11,
+      "list_type" => [1],
+      "listing_days" => 0,
+      "sold_days" => 90,
+      "lang" => "en_US",
+      "province" => "AB"
     }
+
+    sign_request(params)
+  end
+
+  defp sign_request(params) do
+    ts = DateTime.utc_now() |> DateTime.to_unix() |> to_string() |> String.slice(0, 10)
+
+    signature =
+      params
+      |> Enum.filter(fn {_k, v} -> is_binary(v) or is_number(v) end)
+      |> Enum.sort_by(fn {k, _v} -> k end)
+      |> Enum.reverse()
+      |> Enum.map(fn {k, v} ->
+        "#{URI.encode_www_form(k)}=#{URI.encode_www_form(to_string(v))}"
+      end)
+      |> Enum.join("&")
+      |> String.downcase()
+      |> Kernel.<>(ts)
+      |> Kernel.<>(@api_salt)
+      |> then(&:crypto.hash(:md5, &1))
+      |> Base.encode16(case: :lower)
+
+    Map.merge(params, %{"signature" => signature, "ts" => ts})
   end
 
   # --- Private: parse_listing helpers ---

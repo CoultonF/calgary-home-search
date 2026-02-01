@@ -1,0 +1,42 @@
+{
+  "name": "Calgary Home Search",
+  "dockerComposeFile": "docker-compose.yml",
+  "service": "app",
+  "workspaceFolder": "/workspace",
+  "features": {
+    "ghcr.io/devcontainers/features/nix:1": {
+      "multiUser": true,
+      "extraNixConfig": "experimental-features = nix-command flakes"
+    },
+    "ghcr.io/devcontainers/features/node:1": {},
+    "ghcr.io/anthropics/devcontainer-features/claude-code:1": {}
+  },
+  "mounts": [
+    "source=${localEnv:HOME}/.claude,target=/home/vscode/.claude,type=bind,consistency=cached"
+  ],
+  "containerEnv": {
+    "CLAUDE_CONFIG_DIR": "/home/vscode/.claude"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "JakeBecker.elixir-ls",
+        "jnoortheen.nix-ide",
+        "bradlc.vscode-tailwindcss",
+        "phoenixframework.phoenix",
+        "benvp.vscode-hex-pm",
+        "anthropic.claude-code"
+      ],
+      "settings": {
+        "elixirLS.dialyzerEnabled": false,
+        "editor.formatOnSave": true,
+        "files.associations": {
+          "*.heex": "phoenix-heex"
+        }
+      }
+    }
+  },
+  "forwardPorts": [4000, 5432],
+  "postCreateCommand": "nix develop --command bash -c 'mix local.hex --force && mix local.rebar --force && mix deps.get'",
+  "remoteUser": "vscode"
+}

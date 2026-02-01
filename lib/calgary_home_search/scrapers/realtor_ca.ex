@@ -207,11 +207,20 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
   defp fetch_page(page, records_per_page, req_options) do
     params = build_params(page, records_per_page)
 
+    if Keyword.has_key?(req_options, :plug) do
+      fetch_page_req(params, req_options)
+    else
+      fetch_page_curl(params)
+    end
+  end
+
+  # Used in tests via Req.Test stubs
+  defp fetch_page_req(params, req_options) do
     req_opts =
       Keyword.merge(
         [
           form: params,
-          headers: [{"user-agent", @user_agent}],
+          headers: request_headers(),
           receive_timeout: 30_000
         ],
         req_options
@@ -229,10 +238,79 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
     end
   end
 
+  # Production path: uses system curl to bypass Imperva TLS fingerprinting
+  defp fetch_page_curl(params) do
+    form_body = Enum.map_join(params, "&", fn {k, v} -> "#{URI.encode(k)}=#{URI.encode(v)}" end)
+
+    headers =
+      request_headers()
+      |> Enum.flat_map(fn {k, v} -> ["-H", "#{k}: #{v}"] end)
+
+    args =
+      [
+        "-s",
+        "-X",
+        "POST",
+        "-w",
+        "\n%{http_code}",
+        "--max-time",
+        "30",
+        "-H",
+        "content-type: application/x-www-form-urlencoded",
+        "--compressed"
+      ] ++
+        headers ++
+        [
+          "-d",
+          form_body,
+          @api_url
+        ]
+
+    case System.cmd("curl", args, stderr_to_stdout: true) do
+      {output, 0} ->
+        parse_curl_response(output)
+
+      {output, exit_code} ->
+        Logger.error("RealtorCa: curl exited with code #{exit_code}: #{output}")
+        {:error, {:curl_failed, exit_code}}
+    end
+  end
+
+  defp parse_curl_response(output) do
+    lines = String.split(output, "\n")
+    status_line = List.last(lines) |> String.trim()
+    body_text = lines |> Enum.drop(-1) |> Enum.join("\n")
+
+    case Integer.parse(status_line) do
+      {200, _} ->
+        case Jason.decode(body_text) do
+          {:ok, body} when is_map(body) -> {:ok, body}
+          {:ok, _} -> {:error, :unexpected_response_format}
+          {:error, reason} -> {:error, {:json_decode_error, reason}}
+        end
+
+      {status, _} ->
+        {:error, {:unexpected_status, status}}
+
+      :error ->
+        {:error, {:curl_parse_error, output}}
+    end
+  end
+
+  defp request_headers do
+    [
+      {"user-agent", @user_agent},
+      {"origin", "https://www.realtor.ca"},
+      {"referer", "https://www.realtor.ca/"},
+      {"accept", "*/*"},
+      {"accept-language", "en-US,en;q=0.9"}
+    ]
+  end
+
   defp build_params(page, records_per_page) do
     [
       {"CultureId", "1"},
-      {"ApplicationId", "1"},
+      {"ApplicationId", "37"},
       {"PropertySearchTypeId", "1"},
       {"TransactionTypeId", "2"},
       {"LatitudeMin", @latitude_min},
