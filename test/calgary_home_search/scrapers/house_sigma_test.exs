@@ -143,6 +143,7 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
 
       assert params.listing_source == "house_sigma"
       assert params.status == "active"
+      assert params.mls_id == "A2099001"
     end
 
     test "uses sold_price when _status is sold" do
@@ -396,7 +397,11 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
 
     test "handles multiple clusters with multiple IDs" do
       clusters = [
-        %{"count" => 2, "ids" => ["id1", "id2"], "location" => %{"lat" => 51.04, "lon" => -114.07}},
+        %{
+          "count" => 2,
+          "ids" => ["id1", "id2"],
+          "location" => %{"lat" => 51.04, "lon" => -114.07}
+        },
         %{"count" => 1, "ids" => ["id3"], "location" => %{"lat" => 51.05, "lon" => -114.08}}
       ]
 
@@ -459,16 +464,17 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
   # -------------------------------------------------------------------
 
   describe "upsert logic" do
-    test "parsed HouseSigma listing can be upserted" do
+    test "parsed HouseSigma listing can be upserted with mls_id" do
       {:ok, parsed} = HouseSigma.parse_listing(@sample_listing)
       assert {:ok, listing} = Listings.upsert_listing(parsed)
 
       assert listing.address == "100 Stephen Ave SW, Calgary, AB"
       assert listing.price == 680_000
       assert listing.listing_source == "house_sigma"
+      assert listing.mls_id == "A2099001"
     end
 
-    test "upsert updates price and status on duplicate listing_url" do
+    test "upsert updates all data fields on duplicate mls_id" do
       {:ok, parsed} = HouseSigma.parse_listing(@sample_listing)
       assert {:ok, _first} = Listings.upsert_listing(parsed)
 
@@ -477,7 +483,49 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
 
       assert second.price == 640_000
       assert second.status == "sold"
+      assert second.mls_id == "A2099001"
 
+      # Deduped on mls_id — only one record
+      assert length(Listings.list_listings()) == 1
+    end
+
+    test "upsert merges data when same mls_id comes from different listing_source" do
+      # First insert from house_sigma
+      {:ok, parsed_hs} = HouseSigma.parse_listing(@sample_listing)
+      assert {:ok, first} = Listings.upsert_listing(parsed_hs)
+
+      assert first.listing_source == "house_sigma"
+      assert first.mls_id == "A2099001"
+
+      # Second insert from realtor_ca with same mls_id but different source/data
+      realtor_params = %{
+        address: "100 Stephen Avenue SW, Calgary, AB",
+        price: 690_000,
+        bedrooms: 3,
+        bathrooms: 2.5,
+        sqft: 1900,
+        listing_url: "https://www.realtor.ca/real-estate/12345/100-stephen-ave-sw",
+        listing_source: "realtor_ca",
+        status: "active",
+        lat: 51.0454,
+        lng: -114.0626,
+        mls_id: "A2099001",
+        property_type: "Single Family",
+        year_built: 2005
+      }
+
+      assert {:ok, second} = Listings.upsert_listing(realtor_params)
+
+      # Should merge into the same record — all fields replaced
+      assert second.mls_id == "A2099001"
+      assert second.listing_source == "realtor_ca"
+      assert second.price == 690_000
+      assert second.sqft == 1900
+      assert second.property_type == "Single Family"
+      assert second.year_built == 2005
+      assert second.listing_url == "https://www.realtor.ca/real-estate/12345/100-stephen-ave-sw"
+
+      # Only one record in the DB
       assert length(Listings.list_listings()) == 1
     end
   end

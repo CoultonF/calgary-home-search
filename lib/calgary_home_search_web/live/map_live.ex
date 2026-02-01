@@ -201,16 +201,25 @@ defmodule CalgaryHomeSearchWeb.MapLive do
       <div class="bg-gray-900 px-4 flex items-center gap-4 h-12 z-20 shadow-md">
         <%!-- Left: Navigation --%>
         <div class="flex items-center gap-4 shrink-0">
-          <.link navigate={~p"/"} class="text-sm font-bold text-white whitespace-nowrap tracking-tight">
+          <.link
+            navigate={~p"/"}
+            class="text-sm font-bold text-white whitespace-nowrap tracking-tight"
+          >
             CalgaryHomeSearch
           </.link>
           <div class="w-px h-5 bg-gray-700"></div>
           <nav class="flex items-center gap-1">
             <span class="text-sm font-medium text-white bg-gray-700 px-2.5 py-1 rounded">Map</span>
-            <.link navigate={~p"/listings"} class="text-sm font-medium text-gray-400 hover:text-white px-2.5 py-1 rounded hover:bg-gray-800 transition-colors">
+            <.link
+              navigate={~p"/listings"}
+              class="text-sm font-medium text-gray-400 hover:text-white px-2.5 py-1 rounded hover:bg-gray-800 transition-colors"
+            >
               Listings
             </.link>
-            <.link navigate={~p"/neighbourhoods"} class="text-sm font-medium text-gray-400 hover:text-white px-2.5 py-1 rounded hover:bg-gray-800 transition-colors">
+            <.link
+              navigate={~p"/neighbourhoods"}
+              class="text-sm font-medium text-gray-400 hover:text-white px-2.5 py-1 rounded hover:bg-gray-800 transition-colors"
+            >
               Neighbourhoods
             </.link>
           </nav>
@@ -257,7 +266,10 @@ defmodule CalgaryHomeSearchWeb.MapLive do
             :if={@show_neighbourhood_dropdown}
             class="absolute top-full left-0 mt-1 w-64 max-h-80 overflow-y-auto bg-gray-800 rounded-lg shadow-xl border border-gray-700 z-40"
           >
-            <div :if={@filtered_boundary_options == []} class="px-3 py-4 text-xs text-gray-500 text-center">
+            <div
+              :if={@filtered_boundary_options == []}
+              class="px-3 py-4 text-xs text-gray-500 text-center"
+            >
               No neighbourhoods found
             </div>
             <div :for={{quadrant, items} <- @filtered_boundary_options}>
@@ -288,7 +300,11 @@ defmodule CalgaryHomeSearchWeb.MapLive do
               value={@filter_form[:status].value}
             >
               <option value="">Status</option>
-              <option :for={s <- Listing.statuses()} value={s} selected={@filter_form[:status].value == s}>
+              <option
+                :for={s <- Listing.statuses()}
+                value={s}
+                selected={@filter_form[:status].value == s}
+              >
                 {String.capitalize(s)}
               </option>
             </select>
@@ -312,7 +328,11 @@ defmodule CalgaryHomeSearchWeb.MapLive do
               value={@filter_form[:bedrooms_min].value}
             >
               <option value="">Beds</option>
-              <option :for={b <- 1..5} value={b} selected={@filter_form[:bedrooms_min].value == to_string(b)}>
+              <option
+                :for={b <- 1..5}
+                value={b}
+                selected={@filter_form[:bedrooms_min].value == to_string(b)}
+              >
                 {b}+
               </option>
             </select>
@@ -326,7 +346,12 @@ defmodule CalgaryHomeSearchWeb.MapLive do
             class="inline-flex items-center gap-1 bg-orange-500 text-white px-3 py-1 rounded-full text-xs font-semibold shadow-sm"
           >
             {title_case(@selected_boundary_name)}
-            <button phx-click="close_detail" class="ml-1 text-orange-200 hover:text-white transition-colors">&times;</button>
+            <button
+              phx-click="close_detail"
+              class="ml-1 text-orange-200 hover:text-white transition-colors"
+            >
+              &times;
+            </button>
           </span>
         </div>
       </div>

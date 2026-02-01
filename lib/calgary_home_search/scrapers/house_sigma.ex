@@ -226,6 +226,8 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
     lng = parse_float(Map.get(raw, "lng"))
     listing_url = build_listing_url(raw)
 
+    mls_id = Map.get(raw, "mls")
+
     {:ok,
      %{
        address: address,
@@ -237,7 +239,8 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
        listing_source: "house_sigma",
        status: status,
        lat: lat,
-       lng: lng
+       lng: lng,
+       mls_id: mls_id
      }}
   end
 

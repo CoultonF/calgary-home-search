@@ -136,14 +136,14 @@ defmodule CalgaryHomeSearch.Listings do
   end
 
   @doc """
-  Upserts a listing based on listing_url.
+  Upserts a listing based on mls_id.
 
-  If a listing with the same listing_url already exists, updates price and status.
+  If a listing with the same mls_id already exists, updates all data fields.
   Otherwise, inserts a new listing.
 
   ## Examples
 
-      iex> upsert_listing(%{listing_url: "https://...", address: "123 Main St", status: "active"})
+      iex> upsert_listing(%{mls_id: "A2098765", address: "123 Main St", status: "active"})
       {:ok, %Listing{}}
 
   """
@@ -151,8 +151,30 @@ defmodule CalgaryHomeSearch.Listings do
     %Listing{}
     |> Listing.changeset(attrs)
     |> Repo.insert(
-      on_conflict: {:replace, [:price, :status, :lat, :lng, :updated_at]},
-      conflict_target: {:unsafe_fragment, ~s<(listing_url) WHERE listing_url IS NOT NULL>}
+      on_conflict:
+        {:replace,
+         [
+           :price,
+           :status,
+           :lat,
+           :lng,
+           :bedrooms,
+           :bathrooms,
+           :sqft,
+           :property_type,
+           :year_built,
+           :lot_size_sqft,
+           :parking_spaces,
+           :property_tax,
+           :days_on_market,
+           :sold_price,
+           :sold_date,
+           :original_list_price,
+           :listing_url,
+           :listing_source,
+           :updated_at
+         ]},
+      conflict_target: {:unsafe_fragment, ~s<(mls_id) WHERE mls_id IS NOT NULL>}
     )
   end
 

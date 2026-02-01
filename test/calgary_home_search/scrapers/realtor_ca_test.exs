@@ -59,6 +59,7 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCaTest do
 
       assert params.listing_source == "realtor_ca"
       assert params.status == "active"
+      assert params.mls_id == "A2098765"
     end
 
     test "handles missing optional fields gracefully" do
@@ -220,18 +221,19 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCaTest do
   end
 
   describe "upsert logic" do
-    test "upsert_listing/1 creates a new listing" do
+    test "upsert_listing/1 creates a new listing with mls_id" do
       {:ok, parsed} = RealtorCa.parse_listing(@sample_listing)
       assert {:ok, listing} = Listings.upsert_listing(parsed)
 
       assert listing.address == "123 Main St SW, Calgary, AB"
       assert listing.price == 450_000
+      assert listing.mls_id == "A2098765"
 
       assert listing.listing_url ==
                "https://www.realtor.ca/real-estate/12345/123-main-st-sw-calgary"
     end
 
-    test "upsert_listing/1 updates price and status on duplicate listing_url" do
+    test "upsert_listing/1 updates all data fields on duplicate mls_id" do
       {:ok, parsed} = RealtorCa.parse_listing(@sample_listing)
       assert {:ok, _first} = Listings.upsert_listing(parsed)
 
@@ -240,13 +242,14 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCaTest do
 
       assert second.price == 475_000
       assert second.status == "sold"
+      assert second.mls_id == "A2098765"
 
-      # Verify only one record exists
+      # Verify only one record exists (deduped on mls_id)
       all_listings = Listings.list_listings()
       assert length(all_listings) == 1
     end
 
-    test "upsert_listing/1 does not create duplicates on re-run" do
+    test "upsert_listing/1 does not create duplicates on re-run (mls_id dedup)" do
       {:ok, parsed_1} = RealtorCa.parse_listing(@sample_listing)
       {:ok, parsed_2} = RealtorCa.parse_listing(@sample_listing_2)
 
@@ -255,7 +258,7 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCaTest do
       assert {:ok, _} = Listings.upsert_listing(parsed_2)
       assert length(Listings.list_listings()) == 2
 
-      # Second run (simulating re-scrape)
+      # Second run (simulating re-scrape) — same mls_ids, no duplicates
       assert {:ok, _} = Listings.upsert_listing(parsed_1)
       assert {:ok, _} = Listings.upsert_listing(parsed_2)
       assert length(Listings.list_listings()) == 2

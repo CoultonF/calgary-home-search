@@ -70,6 +70,8 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
     lng = parse_float(Map.get(address_data, "Longitude"))
     listing_url = build_listing_url(raw)
 
+    mls_id = Map.get(raw, "MlsNumber")
+
     {:ok,
      %{
        address: address,
@@ -81,7 +83,8 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
        listing_source: "realtor_ca",
        status: "active",
        lat: lat,
-       lng: lng
+       lng: lng,
+       mls_id: mls_id
      }}
   end
 

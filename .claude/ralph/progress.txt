@@ -8,7 +8,7 @@
 - The `listings` table has a unique partial index on `mls_id` (WHERE mls_id IS NOT NULL) for MLS-based deduplication
 - Realtor.ca API: POST to `https://api2.realtor.ca/Listing.svc/PropertySearch_Post` with form-encoded params, returns JSON with `Results` array and `Paging` object
 - Realtor.ca result JSON nesting: `Property.Address.AddressText` for address, `Property.Price` for price (string like "$500,000"), `Building.Bedrooms`/`Building.BathroomTotal`/`Building.SizeInterior` for property details, `Property.Address.Latitude`/`Longitude` for coordinates, `RelativeURLEn` for listing URL
-- Use `Listings.upsert_listing/1` (not `create_listing/1`) when ingesting scraped data — it uses `on_conflict: {:replace, [:price, :status, :updated_at]}` with `conflict_target: {:unsafe_fragment, ~s<(listing_url) WHERE listing_url IS NOT NULL>}`
+- Use `Listings.upsert_listing/1` (not `create_listing/1`) when ingesting scraped data — it uses `on_conflict: {:replace, [all data fields]}` with `conflict_target: {:unsafe_fragment, ~s<(mls_id) WHERE mls_id IS NOT NULL>}`
 - The `listings` table has a unique partial index on `listing_url` (WHERE listing_url IS NOT NULL) for upsert support — **must use `{:unsafe_fragment, ...}` for conflict_target with partial indexes**, not just `:listing_url`
 - For HTTP testing with Req, use `Req.Test.stub/2` + `Req.Test.json/2` and pass `req_options: [plug: {Req.Test, ModuleName}]` through adapter opts
 - Pass `rate_limit_ms: 0` in tests to skip pagination delays
@@ -547,4 +547,25 @@
   - The new mls_id unique partial index uses same pattern as listing_url index: `WHERE mls_id IS NOT NULL`
   - US-002 will change `upsert_listing/1` to use mls_id as conflict target instead of listing_url
   - All new fields are optional (no NOT NULL constraints) to allow gradual data population from scrapers
+---
+
+## 2026-02-01 - US-002 (playwright-listing-scrapers branch)
+- Changed `upsert_listing/1` conflict target from `listing_url` to `mls_id` using `{:unsafe_fragment, ~s<(mls_id) WHERE mls_id IS NOT NULL>}`
+- Expanded `on_conflict` replace list to include all data fields: price, status, lat, lng, bedrooms, bathrooms, sqft, property_type, year_built, lot_size_sqft, parking_spaces, property_tax, days_on_market, sold_price, sold_date, original_list_price, listing_url, listing_source, updated_at
+- Added `mls_id` to `RealtorCa.parse_listing/1` output (from `MlsNumber` field in raw JSON)
+- Added `mls_id` to `HouseSigma.parse_listing/1` output (from `mls` field in raw JSON)
+- Updated existing upsert tests in both RealtorCa and HouseSigma test files to assert on `mls_id` dedup
+- Added new cross-source merge test: same `mls_id` from house_sigma then realtor_ca merges into one record with all fields replaced
+- All 113 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search/listings.ex` — changed conflict_target and expanded on_conflict replace list
+  - `lib/calgary_home_search/scrapers/realtor_ca.ex` — added mls_id to parse_listing output
+  - `lib/calgary_home_search/scrapers/house_sigma.ex` — added mls_id to parse_listing output
+  - `test/calgary_home_search/scrapers/realtor_ca_test.exs` — updated upsert tests for mls_id dedup, added mls_id assertion
+  - `test/calgary_home_search/scrapers/house_sigma_test.exs` — updated upsert tests for mls_id dedup, added cross-source merge test
+- **Learnings for future iterations:**
+  - Both scrapers must include `mls_id` in their `parse_listing/1` output for the mls_id-based upsert to work — RealtorCa gets it from `MlsNumber`, HouseSigma gets it from `mls`
+  - The `on_conflict: {:replace, [...]}` list must include all fields you want to update on conflict — any field not in the list will retain its original value from the first insert
+  - Cross-source merge test verifies that listing_source itself gets replaced — this is important for the merge priority logic in US-013
+  - US-003 will create the price_histories table and schema for tracking price changes over time
 ---

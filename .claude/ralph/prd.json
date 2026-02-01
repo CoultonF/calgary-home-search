@@ -32,7 +32,7 @@
         "Tests pass"
       ],
       "priority": 2,
-      "passes": false,
+      "passes": true,
       "notes": "Current upsert uses conflict_target: {:unsafe_fragment, ~s<(listing_url) WHERE listing_url IS NOT NULL>}. Change to mls_id-based. The unsafe_fragment pattern is required for partial indexes in Ecto. Upsert function is in lib/calgary_home_search/listings.ex."
     },
     {
