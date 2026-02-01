@@ -1,342 +1,315 @@
 {
   "project": "CalgaryHomeSearch",
-  "branchName": "ralph/full-feature-buildout",
-  "description": "Full feature buildout: scrapers, geo layers, search/filtering, neighbourhood scoring, and production deployment",
+  "branchName": "ralph/playwright-listing-scrapers",
+  "description": "Playwright-based listing scrapers for HouseSigma and Realtor.ca with full data extraction, MLS ID deduplication, price history tracking, and PostGIS neighbourhood assignment",
   "userStories": [
     {
       "id": "US-001",
-      "title": "Implement Realtor.ca fetch_listings with pagination and rate limiting",
-      "description": "As a developer, I want the RealtorCa adapter to POST to the Realtor.ca API with Calgary bounding box params and paginate through all result pages with rate limiting.",
+      "title": "Add MLS ID and new detail columns to listings table",
+      "description": "As a developer, I need the listings table to support MLS ID as a unique key and additional detail fields for comprehensive listing data.",
       "acceptanceCriteria": [
-        "fetch_listings/1 POSTs to https://api2.realtor.ca/Listing.svc/PropertySearch_Post with Calgary bounding box (LatitudeMin=50.84, LatitudeMax=51.21, LongitudeMin=-114.32, LongitudeMax=-113.86)",
-        "Pagination loops through all pages using CurrentPage and TotalPages from response",
-        "Minimum 2-second delay between page requests",
-        "User-Agent header is set to mimic a browser",
-        "Returns a list of raw listing maps on success",
-        "Typecheck passes"
+        "Migration adds columns: mls_id (string), property_type (string), year_built (integer), lot_size_sqft (integer), parking_spaces (integer), property_tax (integer), days_on_market (integer), sold_price (integer), sold_date (date), original_list_price (integer)",
+        "Migration adds unique partial index on mls_id (WHERE mls_id IS NOT NULL)",
+        "Listing schema and changeset updated to cast and include all new fields",
+        "mix ecto.migrate runs without errors",
+        "Typecheck passes",
+        "Tests pass"
       ],
       "priority": 1,
       "passes": true,
-      "notes": "Stub exists at lib/calgary_home_search/scrapers/realtor_ca.ex. API is unauthenticated POST with form-encoded params. Key params: CultureId=1, ApplicationId=1, PropertySearchTypeId=1, TransactionTypeId=2, RecordsPerPage=50."
+      "notes": "Listing schema is at lib/calgary_home_search/listings/listing.ex. Current fields: address, price, bedrooms, bathrooms, sqft, listing_url, listing_source, status, notes, lat, lng, neighbourhood_id. All schemas use binary_id primary keys and UTC timestamps."
     },
     {
       "id": "US-002",
-      "title": "Implement Realtor.ca parse_listing to map JSON fields to Listing schema",
-      "description": "As a developer, I want parse_listing/1 to extract and map Realtor.ca JSON fields to our Listing schema fields.",
+      "title": "Change upsert_listing to use MLS ID as conflict target",
+      "description": "As a developer, I need upsert_listing/1 to deduplicate on mls_id instead of listing_url so that the same property from different sources merges into one record.",
       "acceptanceCriteria": [
-        "parse_listing/1 maps address, price, bedrooms, bathrooms, sqft, lat, lng, listing_url from Realtor.ca JSON",
-        "listing_source is set to 'realtor_ca'",
-        "Handles missing optional fields gracefully (nil for sqft if not provided)",
-        "Returns a map compatible with Listings.create_listing/1",
-        "Typecheck passes"
+        "upsert_listing/1 uses mls_id as the conflict target with unsafe_fragment for the partial index: (mls_id) WHERE mls_id IS NOT NULL",
+        "On conflict, all data fields are replaced (not just price/status): price, status, lat, lng, bedrooms, bathrooms, sqft, property_type, year_built, lot_size_sqft, parking_spaces, property_tax, days_on_market, sold_price, sold_date, original_list_price, listing_url, listing_source, updated_at",
+        "Existing tests updated to use mls_id for dedup assertions",
+        "New test: upserting a listing with same mls_id but different listing_source merges the data",
+        "Typecheck passes",
+        "Tests pass"
       ],
       "priority": 2,
-      "passes": true,
-      "notes": "Response JSON has a Results array. Each result contains Property, Building, and other nested objects."
+      "passes": false,
+      "notes": "Current upsert uses conflict_target: {:unsafe_fragment, ~s<(listing_url) WHERE listing_url IS NOT NULL>}. Change to mls_id-based. The unsafe_fragment pattern is required for partial indexes in Ecto. Upsert function is in lib/calgary_home_search/listings.ex."
     },
     {
       "id": "US-003",
-      "title": "Wire RealtorCa adapter into ScrapeListings worker with upsert logic",
-      "description": "As a developer, I want the ScrapeListings worker to call RealtorCa.fetch_listings/1 and upsert results into the listings table.",
+      "title": "Create price_histories table and schema",
+      "description": "As a developer, I need a price history table to track when listing prices change over time.",
       "acceptanceCriteria": [
-        "ScrapeListings worker calls RealtorCa.fetch_listings/1 and processes results",
-        "Upserts on listing_url to avoid duplicates",
-        "Price and status are updated on re-scrape for existing listings",
+        "Migration creates price_histories table: id (binary_id PK), listing_id (references listings, not null), price (integer, not null), price_type (string, not null), recorded_at (utc_datetime, not null)",
+        "Index on [listing_id, price_type, recorded_at]",
+        "PriceHistory schema with belongs_to :listing association",
+        "Listing schema updated with has_many :price_histories",
+        "mix ecto.migrate runs without errors",
         "Typecheck passes"
       ],
       "priority": 3,
-      "passes": true,
-      "notes": "ScrapeListings Oban worker already exists and runs on a 6-hour cron. Add upsert logic using Ecto's on_conflict."
+      "passes": false,
+      "notes": "price_type values: 'list' or 'sold'. Schema should go in lib/calgary_home_search/listings/price_history.ex. Follow existing patterns: binary_id PKs, UTC timestamps."
     },
     {
       "id": "US-004",
-      "title": "Write tests for RealtorCa adapter with mocked HTTP responses",
-      "description": "As a developer, I want tests for the RealtorCa adapter so I can verify parsing and pagination logic without hitting the real API.",
+      "title": "Add record_price_change function to Listings context",
+      "description": "As a developer, I need a function that records price history entries only when the price actually changes.",
       "acceptanceCriteria": [
-        "Test for fetch_listings/1 with mocked HTTP response verifying pagination",
-        "Test for parse_listing/1 verifying correct field mapping from sample JSON",
-        "Test for upsert logic verifying no duplicates on re-run",
+        "Listings.record_price_change/3 accepts listing_id, price (integer), and price_type (string)",
+        "Inserts a PriceHistory entry only if the price differs from the most recent entry of the same price_type for that listing",
+        "If no previous entry exists for that price_type, always inserts",
+        "Returns {:ok, price_history} on insert or {:ok, :no_change} when price unchanged",
+        "Tests: new price inserts, same price skips, different price_type inserts independently",
+        "Typecheck passes",
         "Tests pass"
       ],
       "priority": 4,
-      "passes": true,
-      "notes": "Use Req.Test or mock the HTTP client. Include sample Realtor.ca JSON response fixtures."
+      "passes": false,
+      "notes": "Query most recent PriceHistory by listing_id + price_type ordered by recorded_at desc, limit 1. Compare price. Insert if different or no previous entry exists."
     },
     {
       "id": "US-005",
-      "title": "Implement HouseSigma session management (login and cookie storage)",
-      "description": "As a developer, I want the HouseSigma adapter to authenticate via their login endpoint and manage session cookies.",
+      "title": "Install Playwright Node.js package and create scraper script",
+      "description": "As a developer, I need Playwright installed as a Node.js package with a script that accepts JSON commands via stdin and returns results via stdout.",
       "acceptanceCriteria": [
-        "Adapter reads HOUSE_SIGMA_EMAIL and HOUSE_SIGMA_PASSWORD from env config",
-        "Config entries added to config/runtime.exs for house_sigma credentials",
-        "Env vars added to .env.example: HOUSE_SIGMA_EMAIL, HOUSE_SIGMA_PASSWORD",
-        "Login function POSTs credentials and stores the session cookie",
-        "Session cookie is reused across requests within a scrape run",
-        "If credentials are missing, logs a warning and returns {:error, :no_credentials}",
+        "scripts/playwright/package.json exists with playwright dependency",
+        "scripts/playwright/scraper.js reads JSON commands from stdin line-by-line",
+        "Script supports commands: launch (start browser), navigate (go to URL), wait_for_selector, query_selector_all, get_text, get_attribute, evaluate, screenshot, close",
+        "Each command returns a JSON response on stdout with {id, result} or {id, error}",
+        "launch command starts Chromium in headless mode by default",
+        "close command shuts down the browser cleanly",
+        "npm install in scripts/playwright/ completes successfully",
         "Typecheck passes"
       ],
       "priority": 5,
-      "passes": true,
-      "notes": "Stub exists at lib/calgary_home_search/scrapers/house_sigma.ex. Login flow needs to be reverse-engineered from browser devtools. Document discovered endpoints in module docs."
+      "passes": false,
+      "notes": "The Node.js script is a simple JSON-over-stdio protocol. Each line of stdin is a JSON command {id, command, args}. Each line of stdout is a JSON response {id, result} or {id, error}. The id field is used to correlate requests with responses. Keep it simple — no WebSocket, no HTTP server."
     },
     {
       "id": "US-006",
-      "title": "Implement HouseSigma fetch_listings and parse_listing",
-      "description": "As a developer, I want the HouseSigma adapter to fetch and parse Calgary listings using the authenticated session.",
+      "title": "Create Elixir PlaywrightRunner module using Erlang Port",
+      "description": "As a developer, I need an Elixir module that spawns the Node.js Playwright process and provides a clean API for sending commands and receiving results.",
       "acceptanceCriteria": [
-        "fetch_listings/1 searches Calgary area using the authenticated session",
-        "parse_listing/1 extracts address, price, bedrooms, bathrooms, sqft, lat, lng, listing_url",
-        "listing_source is set to 'house_sigma'",
-        "Upserts on listing_url to avoid duplicates",
-        "Typecheck passes"
+        "CalgaryHomeSearch.Scrapers.PlaywrightRunner module uses Erlang Port to spawn node scripts/playwright/scraper.js",
+        "start_link/1 launches the Node process and returns {:ok, pid} — accepts opts for headless mode",
+        "navigate/2 sends navigate command and waits for response with configurable timeout (default 30s)",
+        "wait_for_selector/3 waits for a CSS selector to appear (default 10s timeout)",
+        "query_selector_all/2 returns list of element handles/text content",
+        "get_text/2 gets inner text of a selector",
+        "get_attribute/3 gets an attribute value from a selector",
+        "evaluate/2 evaluates arbitrary JavaScript and returns the result",
+        "stop/1 sends close command and closes the port",
+        "Process cleanup: if the Elixir process dies, the Port is closed and Node process is killed",
+        "Typecheck passes",
+        "Tests pass"
       ],
       "priority": 6,
-      "passes": true,
-      "notes": "Some data may be HTML (parse with Floki), some may be JSON. Handle both response formats."
+      "passes": false,
+      "notes": "Use Port.open({:spawn_executable, node_path}, [:binary, :exit_status, {:args, [script_path]}, {:line, 1_048_576}]) for line-buffered JSON communication. Each command gets a unique ID via System.unique_integer. Store pending requests in a map and match responses by ID. Module should be a GenServer."
     },
     {
       "id": "US-007",
-      "title": "Write tests for HouseSigma adapter with mocked HTTP responses",
-      "description": "As a developer, I want tests for the HouseSigma adapter covering auth, fetching, and parsing with mocked responses.",
+      "title": "Create mock PlaywrightRunner for testing",
+      "description": "As a developer, I need a mock PlaywrightRunner so scrapers can be tested without launching a real browser.",
       "acceptanceCriteria": [
-        "Test for login flow with mocked response",
-        "Test for fetch_listings/1 with mocked authenticated response",
-        "Test for parse_listing/1 verifying correct field mapping",
-        "Test for missing credentials logging warning and returning error",
+        "CalgaryHomeSearch.Scrapers.PlaywrightRunner.Mock module implements the same API as PlaywrightRunner",
+        "Mock accepts a response map in start_link/1 that maps {command, args} to responses",
+        "Scraper modules accept a :runner option (defaults to PlaywrightRunner, can be set to Mock in tests)",
+        "Tests demonstrate mock returning canned HTML content for navigate + get_text calls",
+        "Typecheck passes",
         "Tests pass"
       ],
       "priority": 7,
-      "passes": true,
-      "notes": "Mock the HTTP client. Include sample HTML/JSON response fixtures."
+      "passes": false,
+      "notes": "The mock is a simple GenServer that stores a response map and returns matching responses when called. This allows scraper tests to run without Playwright installed."
     },
     {
       "id": "US-008",
-      "title": "Verify SyncGeoLayers worker fetches and stores GeoJSON",
-      "description": "As a developer, I want to verify the SyncGeoLayers worker correctly fetches Calgary open data layers and stores them in the geo_layers table.",
+      "title": "Implement Realtor.ca Playwright scraper — search results extraction",
+      "description": "As a developer, I need the Realtor.ca scraper rewritten to use Playwright for loading filtered search results pages.",
       "acceptanceCriteria": [
-        "SyncGeoLayers worker runs without errors",
-        "Three layers are stored in DB: Community Boundaries, Parks Pathways, Parks and Bike Map",
-        "Each layer has valid GeoJSON data and fetched_at timestamp",
-        "Re-running updates existing layers instead of creating duplicates",
-        "Typecheck passes"
+        "RealtorCa module rewritten to use PlaywrightRunner instead of Req/curl",
+        "Scraper navigates to Realtor.ca Calgary search with URL params for: price $700K-$850K, residential property types (single family, townhouse)",
+        "Handles 'For Sale' transaction type for active listings",
+        "Paginates through all result pages by clicking next-page button and waiting for content load",
+        "Extracts from each search result: MLS ID, address, price, bedrooms, bathrooms, property type, listing URL slug",
+        "Rate limiting: minimum 3-second delay between page navigations via Process.sleep",
+        "Returns list of listing stub maps on success, empty list on zero results",
+        "Implements Scraper behaviour (fetch_listings/1, parse_listing/1)",
+        "Typecheck passes",
+        "Tests pass with mock runner"
       ],
       "priority": 8,
-      "passes": true,
-      "notes": "Worker is fully implemented. This story is about running it, verifying correctness, and fixing any issues found."
+      "passes": false,
+      "notes": "Realtor.ca search URL format: https://www.realtor.ca/map#... with filter params. The search results page renders listing cards with data attributes or structured HTML containing MLS number, price, address, etc. Use evaluate() to extract structured data from the page if CSS selectors are insufficient. The existing RealtorCa module is at lib/calgary_home_search/scrapers/realtor_ca.ex — rewrite it."
     },
     {
       "id": "US-009",
-      "title": "Verify MapLive loads and displays geo layers with toggle controls",
-      "description": "As a user, I want to see Calgary geo layers on the map and toggle them on/off.",
+      "title": "Implement Realtor.ca Playwright scraper — sold listings search",
+      "description": "As a developer, I need the Realtor.ca scraper to also fetch recently sold listings (last 6 months).",
       "acceptanceCriteria": [
-        "MapLive loads layers from DB and pushes them to the JS MapHook on mount",
-        "Community boundaries render as semi-transparent polygon fill with stroke",
-        "Parks pathways render as colored line overlays",
-        "Parks and Bike Map renders as green fill overlays",
-        "Toggle controls show/hide each layer independently",
+        "fetch_listings/1 runs two search passes: one for 'For Sale' (active) and one for 'Recently Sold'",
+        "Sold listings search uses the same price and property type filters",
+        "Sold listings have status set to 'sold' and sold_price populated",
+        "Both active and sold results are combined and returned",
+        "Rate limiting applies to both passes",
         "Typecheck passes",
-        "Verify in browser using dev-browser skill"
+        "Tests pass with mock runner"
       ],
       "priority": 9,
-      "passes": true,
-      "notes": "MapLive and MapHook already support update_layers events and toggle controls. Verify styling is appropriate and fix if needed."
+      "passes": false,
+      "notes": "Realtor.ca has a transaction type toggle between 'For Sale' and 'Recently Sold'. The sold search may use different URL params or require clicking a different tab. Sold listings display sold price and sold date on the cards."
     },
     {
       "id": "US-010",
-      "title": "Add layer legend to the map panel",
-      "description": "As a user, I want a legend on the map showing what each layer color represents.",
+      "title": "Implement Realtor.ca detail page extraction",
+      "description": "As a developer, I need to scrape individual Realtor.ca listing detail pages for comprehensive property data.",
       "acceptanceCriteria": [
-        "Legend displays on the map panel with color swatches matching layer styles",
-        "Legend shows: Community Boundaries, Parks Pathways, Parks and Bike Map",
-        "Legend is visible but does not obstruct the map",
+        "For each listing stub from search results, navigates to the detail page URL",
+        "Extracts: full address, list price, sold price (if sold), MLS number, bedrooms, bathrooms, sqft, lot size, year built, property tax, parking spaces, days on market, property type, listing status",
+        "Extracts lat/lng coordinates from the detail page (embedded map or page data)",
+        "Extracts price history entries if visible on the page (date + price pairs)",
+        "Rate limiting: minimum 3-second delay between detail page requests",
+        "If a detail page fails to load after 30s timeout, logs warning and skips (does not abort entire scrape)",
+        "Detail data is merged into the listing stub map",
         "Typecheck passes",
-        "Verify in browser using dev-browser skill"
+        "Tests pass with mock runner"
       ],
       "priority": 10,
-      "passes": true,
-      "notes": ""
+      "passes": false,
+      "notes": "Realtor.ca detail pages have structured sections for property details, building info, land info, etc. lat/lng may be in a script tag with JSON-LD or embedded in the map iframe. Use evaluate() to extract JSON data from script tags if needed."
     },
     {
       "id": "US-011",
-      "title": "Add filter controls to ListingLive.Index",
-      "description": "As a user, I want filter controls on the listings page to narrow down results by status, price, bedrooms, and neighbourhood.",
+      "title": "Implement HouseSigma Playwright scraper — login and search results",
+      "description": "As a developer, I need the HouseSigma scraper rewritten to use Playwright for login and filtered search results.",
       "acceptanceCriteria": [
-        "Status dropdown filter with options from the status enum (active, watching, offer, sold, delisted, rejected)",
-        "Price range filter with min and max number inputs",
-        "Bedrooms filter with minimum count selector",
-        "Neighbourhood select dropdown populated from existing neighbourhoods",
+        "HouseSigma module rewritten to use PlaywrightRunner instead of Req API calls",
+        "Scraper navigates to HouseSigma login page, fills email/password from env config, and submits the form",
+        "Credentials read from Application.get_env(:calgary_home_search, CalgaryHomeSearch.Scrapers.HouseSigma) — same config as before",
+        "After login, navigates to Calgary search with filters: price $700K-$850K, house types: detached, semi-detached, townhouse (excluding condos, apartments)",
+        "Handles 'For Sale' listings",
+        "Paginates through all result pages",
+        "Extracts from each result: MLS ID, address, price, bedrooms, bathrooms, property type, listing URL",
+        "Rate limiting: minimum 3-second delay between page navigations",
+        "If login fails, logs error and returns empty results (does not crash)",
         "Typecheck passes",
-        "Verify in browser using dev-browser skill"
+        "Tests pass with mock runner"
       ],
       "priority": 11,
-      "passes": true,
-      "notes": "Add controls to the existing ListingLive.Index template."
+      "passes": false,
+      "notes": "HouseSigma requires a free account. Login page is at housesigma.com. After login, the map search page allows filtering by price range, property type, etc. The existing HouseSigma module is at lib/calgary_home_search/scrapers/house_sigma.ex — rewrite it. Keep reading credentials from the same config path."
     },
     {
       "id": "US-012",
-      "title": "Update Listings.list_listings to accept filter params with dynamic Ecto queries",
-      "description": "As a developer, I want list_listings/1 to accept filter params and build dynamic Ecto queries to filter results.",
+      "title": "Implement HouseSigma Playwright scraper — sold listings and detail pages",
+      "description": "As a developer, I need HouseSigma to also fetch sold listings and extract full detail page data.",
       "acceptanceCriteria": [
-        "list_listings/1 accepts a map of optional filter params: status, price_min, price_max, bedrooms_min, neighbourhood_id",
-        "Builds dynamic Ecto query applying only provided filters",
-        "Supports address text search via ILIKE query",
-        "Supports sort options: price_asc, price_desc, newest",
-        "Typecheck passes"
+        "fetch_listings/1 runs searches for both active and sold (last 6 months) listings",
+        "Sold listings have status 'sold' with sold_price and sold_date populated",
+        "For each listing stub, navigates to the detail page",
+        "Extracts from detail page: full address, list price, sold price, MLS number, bedrooms, bathrooms, sqft, lot size, year built, property tax, parking, days on market, lat/lng, property type, listing status",
+        "Extracts price history / sold history timeline if available",
+        "Session/login state persists across all navigations (single browser session per scrape run)",
+        "Failed detail page loads are logged and skipped",
+        "Rate limiting: 3-second delay between detail page requests",
+        "Typecheck passes",
+        "Tests pass with mock runner"
       ],
       "priority": 12,
-      "passes": true,
-      "notes": "Current list_listings/0 takes no params. Update to list_listings/1 with optional filter map."
+      "passes": false,
+      "notes": "HouseSigma has a 'Sold' tab or filter that shows recently sold properties. Detail pages show extensive sold history including previous sale dates and prices. The browser session from login should remain valid throughout the scrape run."
     },
     {
       "id": "US-013",
-      "title": "Add search bar and sort controls to listings page",
-      "description": "As a user, I want a search bar for address text search and sort controls on the listings page.",
+      "title": "Implement cross-scraper merge logic in ScrapeListings worker",
+      "description": "As a developer, I need the ScrapeListings worker to merge listings from both scrapers by MLS ID before upserting.",
       "acceptanceCriteria": [
-        "Search bar input filters listings by address (ILIKE match)",
-        "Sort controls with options: Price (low to high), Price (high to low), Newest first",
-        "Search and sort work together with other filters",
+        "ScrapeListings worker runs both RealtorCa and HouseSigma scrapers",
+        "All parsed listings are grouped by mls_id",
+        "When both sources have data for same MLS ID: non-nil values preferred, Realtor.ca address and lat/lng preferred, most recent price used, HouseSigma sold data preferred",
+        "Merged listings are upserted via mls_id conflict target",
+        "After each upsert, record_price_change is called for both list price and sold price (if present)",
+        "Worker logs summary: total per source, merged count, new inserts, updates",
+        "Worker handles partial failure (one scraper fails, other still saves)",
+        "Listings not found in current scrape are NOT automatically delisted",
         "Typecheck passes",
-        "Verify in browser using dev-browser skill"
+        "Tests pass"
       ],
       "priority": 13,
-      "passes": true,
-      "notes": ""
+      "passes": false,
+      "notes": "Merge priority: 1) Realtor.ca for address/lat/lng (official MLS source), 2) most recent price, 3) HouseSigma for sold data (often has more history), 4) non-nil values for everything else. The ScrapeListings worker is at lib/calgary_home_search/scrapers/workers/scrape_listings.ex."
     },
     {
       "id": "US-014",
-      "title": "Wire filtered listings to map view and persist filters in URL params",
-      "description": "As a user, I want the map to show only my filtered listings and be able to share filtered views via URL.",
+      "title": "Enable PostGIS and add geometry column to neighbourhoods",
+      "description": "As a developer, I need PostGIS enabled and a geometry column on the neighbourhoods table for spatial queries.",
       "acceptanceCriteria": [
-        "Map markers update to show only the current filtered listing set",
-        "Filtered results are pushed to MapHook when filters change",
-        "All filter values persist as URL query params",
-        "Loading a URL with filter params applies those filters on page load",
-        "Typecheck passes",
-        "Verify in browser using dev-browser skill"
+        "Migration enables PostGIS extension: execute 'CREATE EXTENSION IF NOT EXISTS postgis'",
+        "Migration adds geometry column to neighbourhoods table: type geometry(MultiPolygon, 4326)",
+        "Spatial index created on neighbourhoods.geometry using GiST",
+        "geo_postgis hex package added to mix.exs dependencies",
+        "Neighbourhood schema updated to include the geometry field using Geo.PostGIS types",
+        "mix ecto.migrate runs without errors (requires PostGIS extension in the database)",
+        "Typecheck passes"
       ],
       "priority": 14,
-      "passes": true,
-      "notes": "Use LiveView handle_params to read URL params and apply filters."
+      "passes": false,
+      "notes": "Add geo_postgis and geo to mix.exs deps. PostGIS should already be available in the Docker postgres image (postgis/postgis). The geometry column stores Calgary community boundary polygons as MultiPolygon with SRID 4326 (WGS84). Neighbourhood schema is in lib/calgary_home_search/neighbourhoods/neighbourhood.ex."
     },
     {
       "id": "US-015",
-      "title": "Write tests for listing filter queries",
-      "description": "As a developer, I want tests verifying the dynamic filter queries return correct results.",
+      "title": "Update SyncGeoLayers worker to populate neighbourhood geometries",
+      "description": "As a developer, I need the SyncGeoLayers worker to also upsert neighbourhood records with their polygon geometry from the community boundaries GeoJSON.",
       "acceptanceCriteria": [
-        "Test filtering by status returns only matching listings",
-        "Test filtering by price range returns listings within range",
-        "Test filtering by bedrooms minimum returns correct results",
-        "Test address search returns matching listings",
-        "Test combining multiple filters works correctly",
+        "After syncing the Community Boundaries GeoJSON layer, worker iterates through GeoJSON features",
+        "For each feature with a 'name' property, upserts a neighbourhood record with that name and the feature's geometry converted to a PostGIS MultiPolygon",
+        "Existing neighbourhood records matched by name (case-insensitive) get their geometry updated",
+        "New neighbourhood records are created for any community names not yet in the DB",
+        "GeoJSON Polygon geometries are wrapped in MultiPolygon for consistent storage",
+        "Worker logs count of neighbourhoods updated",
+        "Typecheck passes",
         "Tests pass"
       ],
       "priority": 15,
-      "passes": true,
-      "notes": ""
+      "passes": false,
+      "notes": "SyncGeoLayers worker is at lib/calgary_home_search/scrapers/workers/sync_geo_layers.ex. Community Boundaries GeoJSON features have properties.name for the community name. Geometry comes as GeoJSON Polygon — convert to Geo.MultiPolygon struct using Geo.JSON.decode. Use Neighbourhoods.get_neighbourhood_by_name/1 (already exists with case-insensitive LOWER lookup) for matching."
     },
     {
       "id": "US-016",
-      "title": "Add neighbourhood scores display to show page",
-      "description": "As a user, I want to see walkability, transit, and school scores displayed as visual cards on the neighbourhood show page.",
+      "title": "Add point-in-polygon neighbourhood assignment for listings",
+      "description": "As a developer, I need functions that auto-assign listings to neighbourhoods using PostGIS ST_Contains on lat/lng.",
       "acceptanceCriteria": [
-        "Neighbourhood show page displays walkability_score, transit_score, and school_rating as visual score cards/badges",
-        "Scores show numeric values with appropriate visual styling (e.g., color coding)",
-        "Handles nil scores gracefully (shows 'N/A' or similar)",
+        "Listings.assign_neighbourhood/1 takes a listing struct with lat/lng, runs ST_Contains against all neighbourhood geometries, updates listing's neighbourhood_id if a match is found",
+        "Listings.assign_all_neighbourhoods/0 batch-assigns all listings that have lat/lng but no neighbourhood_id, using a single efficient SQL UPDATE with subquery",
+        "Listings with lat/lng outside all neighbourhood boundaries get no assignment (neighbourhood_id stays nil)",
+        "Listings without lat/lng are skipped",
+        "Tests with fixture point and polygon data verify correct assignment",
         "Typecheck passes",
-        "Verify in browser using dev-browser skill"
+        "Tests pass"
       ],
       "priority": 16,
-      "passes": true,
-      "notes": "Score fields already exist on the Neighbourhood schema."
+      "passes": false,
+      "notes": "Use Ecto fragment with ST_Contains(n.geometry, ST_SetSRID(ST_MakePoint(lng, lat), 4326)) for the spatial query. The batch version can use UPDATE listings SET neighbourhood_id = subquery. This runs after listing upserts in the ScrapeListings worker."
     },
     {
       "id": "US-017",
-      "title": "Link neighbourhood show page to its filtered listings with average price",
-      "description": "As a user, I want the neighbourhood page to show its listings and computed average price.",
+      "title": "Wire neighbourhood assignment into ScrapeListings worker and update schedule",
+      "description": "As a developer, I need the ScrapeListings worker to call neighbourhood assignment after upserting and run on an appropriate schedule for Playwright scrapes.",
       "acceptanceCriteria": [
-        "Neighbourhood show page displays a list of its associated listings",
-        "Average listing price is computed from associated active listings and displayed",
-        "Link to view all listings filtered by this neighbourhood",
+        "ScrapeListings worker calls Listings.assign_all_neighbourhoods/0 after all listing upserts complete",
+        "Worker queue concurrency set to 1 in Oban config (only one browser scrape at a time)",
+        "Cron schedule changed to every 12 hours (0 */12 * * *) since Playwright scrapes are slower",
+        "Worker has a 60-minute timeout — if exceeded, the worker is terminated and any spawned browser processes are cleaned up",
+        "PlaywrightRunner.stop/1 is called in an ensure block so browser is cleaned up even on errors",
+        "Worker logs neighbourhood assignment count",
         "Typecheck passes",
-        "Verify in browser using dev-browser skill"
+        "Tests pass"
       ],
       "priority": 17,
-      "passes": true,
-      "notes": "Listings belong_to neighbourhood. Compute avg price with Ecto aggregate query."
-    },
-    {
-      "id": "US-018",
-      "title": "Add neighbourhood detail panel on map boundary click",
-      "description": "As a user, I want to click a community boundary polygon on the map and see neighbourhood details with scores and listing count.",
-      "acceptanceCriteria": [
-        "Clicking a community boundary polygon on the map triggers a neighbourhood detail panel",
-        "Panel shows neighbourhood name, scores, and listing count",
-        "Panel has a link to the full neighbourhood show page",
-        "Typecheck passes",
-        "Verify in browser using dev-browser skill"
-      ],
-      "priority": 18,
-      "passes": true,
-      "notes": "Requires JS hook to handle polygon click events and push to LiveView. Match community boundary name to neighbourhood name."
-    },
-    {
-      "id": "US-019",
-      "title": "Add Compare Neighbourhoods side-by-side view",
-      "description": "As a user, I want to compare multiple neighbourhoods side-by-side to evaluate them.",
-      "acceptanceCriteria": [
-        "Compare view allows selecting 2-4 neighbourhoods",
-        "Side-by-side table shows: name, walkability_score, transit_score, school_rating, avg_price, listing count",
-        "Accessible from the neighbourhoods index page",
-        "Typecheck passes",
-        "Verify in browser using dev-browser skill"
-      ],
-      "priority": 19,
-      "passes": true,
-      "notes": "New LiveView or component within NeighbourhoodLive."
-    },
-    {
-      "id": "US-020",
-      "title": "Fix production Dockerfile multi-stage build",
-      "description": "As a developer, I want the production Dockerfile to build successfully with a working multi-stage build.",
-      "acceptanceCriteria": [
-        "Dockerfile builds successfully with docker compose build",
-        "Multi-stage build produces a minimal release image",
-        "Image starts the Phoenix app correctly",
-        "Typecheck passes"
-      ],
-      "priority": 20,
-      "passes": true,
-      "notes": "Previous mix phx.gen.release --docker failed due to Docker Hub timeout. Manually fix the Dockerfile. Verify the existing Dockerfile and docker-compose.yml."
-    },
-    {
-      "id": "US-021",
-      "title": "Configure production environment and verify docker compose stack",
-      "description": "As a developer, I want docker compose up to start the full app + postgres stack with migrations running automatically.",
-      "acceptanceCriteria": [
-        ".env.example includes all required production env vars (SECRET_KEY_BASE, DATABASE_URL, PHX_HOST)",
-        "docker compose up starts app and postgres containers",
-        "Migrations run automatically via bin/migrate on startup",
-        "Health check passes at /health endpoint",
-        "Database persists across container restarts via volume",
-        "Typecheck passes"
-      ],
-      "priority": 21,
-      "passes": true,
-      "notes": "Generate SECRET_KEY_BASE with mix phx.gen.secret. Ensure docker-compose.yml has postgres volume and proper env var passthrough."
-    },
-    {
-      "id": "US-022",
-      "title": "Add reverse proxy config and backup strategy documentation",
-      "description": "As a developer, I want a reverse proxy config for HTTPS and a documented backup strategy for the PostgreSQL volume.",
-      "acceptanceCriteria": [
-        "Caddy or nginx config file added for HTTPS reverse proxy to port 4000",
-        "PHX_HOST is configurable via environment variable",
-        "PostgreSQL backup script or documentation added (pg_dump based)",
-        "Typecheck passes"
-      ],
-      "priority": 22,
-      "passes": true,
-      "notes": "Add a Caddyfile or nginx.conf to the project root. Keep backup strategy simple — a cron-based pg_dump script."
+      "passes": false,
+      "notes": "Update Oban config in config/config.exs: scrapers queue max to 1, cron schedule to 0 */12 * * *. The worker timeout can use Oban's built-in timeout option or a Task.async with timeout. Ensure PlaywrightRunner cleanup happens via try/after or similar pattern."
     }
   ]
 }

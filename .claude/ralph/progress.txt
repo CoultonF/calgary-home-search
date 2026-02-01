@@ -4,7 +4,8 @@
 - Scraper adapters implement `CalgaryHomeSearch.Scrapers.Scraper` behaviour with `fetch_listings/1` and `parse_listing/1` callbacks
 - Scraper adapters live in `lib/calgary_home_search/scrapers/` with workers in `workers/` subdirectory
 - All schemas use binary_id primary keys and UTC timestamps
-- Listing schema expects: address (required), price (integer), bedrooms (integer), bathrooms (float), sqft (integer), listing_url, listing_source, status, lat/lng (floats)
+- Listing schema expects: address (required), price (integer), bedrooms (integer), bathrooms (float), sqft (integer), listing_url, listing_source, status, lat/lng (floats), mls_id (string), property_type (string), year_built (integer), lot_size_sqft (integer), parking_spaces (integer), property_tax (integer), days_on_market (integer), sold_price (integer), sold_date (date), original_list_price (integer)
+- The `listings` table has a unique partial index on `mls_id` (WHERE mls_id IS NOT NULL) for MLS-based deduplication
 - Realtor.ca API: POST to `https://api2.realtor.ca/Listing.svc/PropertySearch_Post` with form-encoded params, returns JSON with `Results` array and `Paging` object
 - Realtor.ca result JSON nesting: `Property.Address.AddressText` for address, `Property.Price` for price (string like "$500,000"), `Building.Bedrooms`/`Building.BathroomTotal`/`Building.SizeInterior` for property details, `Property.Address.Latitude`/`Longitude` for coordinates, `RelativeURLEn` for listing URL
 - Use `Listings.upsert_listing/1` (not `create_listing/1`) when ingesting scraped data — it uses `on_conflict: {:replace, [:price, :status, :updated_at]}` with `conflict_target: {:unsafe_fragment, ~s<(listing_url) WHERE listing_url IS NOT NULL>}`
@@ -529,4 +530,21 @@
   - The Phoenix app already has `force_ssl` with `rewrite_on: [:x_forwarded_proto]` in prod.exs — Caddy's `header_up X-Forwarded-Proto {scheme}` triggers Phoenix's HTTP→HTTPS redirect correctly
   - `docker compose exec -T` (no TTY) is required for scripted pg_dump — without `-T`, the command fails in cron/non-interactive contexts
   - Backup script uses `set -euo pipefail` for strict error handling — any failure (pg_dump, gzip, etc.) causes immediate exit with non-zero status
+---
+
+## 2026-02-01 - US-001 (playwright-listing-scrapers branch)
+- Added MLS ID and new detail columns to listings table via migration
+- New columns: mls_id (string), property_type (string), year_built (integer), lot_size_sqft (integer), parking_spaces (integer), property_tax (integer), days_on_market (integer), sold_price (integer), sold_date (date), original_list_price (integer)
+- Created unique partial index on mls_id (WHERE mls_id IS NOT NULL) for MLS-based deduplication
+- Updated Listing schema to include all new fields in schema definition and changeset cast
+- Migration: `priv/repo/migrations/20260201184042_add_mls_id_and_detail_columns_to_listings.exs`
+- All 112 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search/listings/listing.ex` — added 10 new fields to schema and changeset
+  - `priv/repo/migrations/20260201184042_add_mls_id_and_detail_columns_to_listings.exs` — new migration
+- **Learnings for future iterations:**
+  - Branch was created from `ralph/full-feature-buildout` which has the full codebase — the `main` branch only has a README
+  - The new mls_id unique partial index uses same pattern as listing_url index: `WHERE mls_id IS NOT NULL`
+  - US-002 will change `upsert_listing/1` to use mls_id as conflict target instead of listing_url
+  - All new fields are optional (no NOT NULL constraints) to allow gradual data population from scrapers
 ---
