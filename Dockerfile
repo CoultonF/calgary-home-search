@@ -88,4 +88,5 @@ EXPOSE 4000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
   CMD curl -f http://localhost:4000/health || exit 1
 
-CMD ["bin/server"]
+# Run migrations then start the server
+CMD ["sh", "-c", "bin/migrate && bin/server"]

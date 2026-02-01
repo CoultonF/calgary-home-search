@@ -4,10 +4,15 @@ services:
     image: calgary-home-search:latest
     ports:
       - "4000:4000"
+    env_file:
+      - path: .env
+        required: false
     environment:
       DATABASE_URL: "ecto://postgres:postgres@db/calgary_home_search_prod"
       SECRET_KEY_BASE: "${SECRET_KEY_BASE}"
       PHX_HOST: "${PHX_HOST:-localhost}"
+      HOUSE_SIGMA_EMAIL: "${HOUSE_SIGMA_EMAIL:-}"
+      HOUSE_SIGMA_PASSWORD: "${HOUSE_SIGMA_PASSWORD:-}"
     depends_on:
       db:
         condition: service_healthy
