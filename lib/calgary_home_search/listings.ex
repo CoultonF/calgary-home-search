@@ -202,4 +202,30 @@ defmodule CalgaryHomeSearch.Listings do
   def change_listing(%Listing{} = listing, attrs \\ %{}) do
     Listing.changeset(listing, attrs)
   end
+
+  @doc """
+  Returns the average price of active listings for a given neighbourhood.
+
+  Returns nil if there are no active listings with a price.
+  """
+  def average_price_for_neighbourhood(neighbourhood_id) do
+    Listing
+    |> where([l], l.neighbourhood_id == ^neighbourhood_id and l.status == "active")
+    |> where([l], not is_nil(l.price))
+    |> Repo.aggregate(:avg, :price)
+    |> case do
+      nil -> nil
+      avg -> round(avg)
+    end
+  end
+
+  @doc """
+  Returns listings belonging to a given neighbourhood.
+  """
+  def listings_for_neighbourhood(neighbourhood_id) do
+    Listing
+    |> where([l], l.neighbourhood_id == ^neighbourhood_id)
+    |> order_by([l], desc: l.inserted_at)
+    |> Repo.all()
+  end
 end

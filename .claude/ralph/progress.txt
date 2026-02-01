@@ -36,6 +36,11 @@
 - `filters_to_query_params/1` strips empty-string values before building URL params to keep URLs clean
 - MapHook can be embedded in any LiveView page — just add `phx-hook="MapHook"` div and handle `map_ready`/`map_click`/`listing_clicked` events
 - Push `update_listings` event both in `handle_params` (for patch navigation) and in `map_ready` (for initial map load) to ensure markers always show
+- daisyUI score cards: use `card` + `card-body` container, `progress` element with `progress-success`/`progress-warning`/`progress-error` for color-coded bars, `text-success`/`text-warning`/`text-error` for score text
+- When creating multiple listings in tests, use `System.unique_integer([:positive])` to generate unique `listing_url` values — the partial unique index on `listing_url` will cause constraint errors otherwise
+- `utc_datetime` has second-level precision — use `Process.sleep(1_100)` between inserts when testing sort-by-newest
+- The `.table` component accepts plain lists (not just LiveStreams) — use `row_id` fn for unique IDs and `:let={item}` directly (no tuple destructuring needed)
+- `Repo.aggregate(:avg, :field)` returns `Decimal` or `nil` — use `round/1` to convert to integer
 
 ## 2026-01-31 - US-001
 - Implemented `RealtorCa.fetch_listings/1` with full pagination and rate limiting
@@ -316,5 +321,69 @@
   - MapHook's `map_ready` event fires when the JS map finishes loading — must push markers there since `handle_params` may fire before the map is ready
   - `push_event` in `handle_params` ensures markers update on every URL change (including browser back/forward)
   - Module attribute `@filter_keys ~w(...)` is cleaner than repeating filter keys in multiple functions
+  - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
+---
+
+## 2026-01-31 - US-015
+- Wrote 27 comprehensive tests for listing filter queries in `test/calgary_home_search/listings_filter_test.exs`
+- **Filter by status** (3 tests): returns only matching status, ignores empty string, ignores missing key
+- **Filter by price range** (5 tests): price_min, price_max, combined min+max, ignores empty string, ignores non-integer input
+- **Filter by bedrooms** (2 tests): returns listings >= bedrooms_min, ignores empty string
+- **Filter by neighbourhood** (2 tests): returns only listings in given neighbourhood, ignores empty string
+- **Address search** (4 tests): substring match, case-insensitive, partial match, ignores empty string
+- **Sorting** (4 tests): price_asc, price_desc, newest (by inserted_at), nil prices sort last
+- **Combined filters** (5 tests): status+price, status+bedrooms+address, neighbourhood+price, filters+sort, no matches returns empty list
+- **No filters** (2 tests): empty map returns all, no arguments returns all
+- All 110 tests pass (27 new + 83 existing), typecheck passes with no warnings
+- Files changed:
+  - `test/calgary_home_search/listings_filter_test.exs` — new comprehensive filter query test suite
+- **Learnings for future iterations:**
+  - `utc_datetime` timestamps have second-level precision — `Process.sleep(1_100)` needed between inserts to guarantee different `inserted_at` values for sort-by-newest tests
+  - The listing fixture has a default `listing_url` — when creating multiple listings in a test, each must have a unique `listing_url` to avoid conflicts with the partial unique index
+  - Helper function `create_listing/1` wrapping `listing_fixture/1` with auto-unique `listing_url` keeps tests clean
+  - Filter functions accept string-keyed maps with string values (matching URL params format) — `Integer.parse/1` handles string-to-int conversion internally
+---
+
+## 2026-01-31 - US-016
+- Added visual score cards/badges for walkability_score, transit_score, and school_rating on neighbourhood show page
+- Each score card displays: numeric value (bold, color-coded), label with icon, scale indicator (e.g., "/ 100"), and a daisyUI progress bar
+- Color coding: green (>=70% of max), yellow (>=40%), red (<40%) — uses daisyUI `text-success`/`text-warning`/`text-error` and `progress-success`/`progress-warning`/`progress-error`
+- Nil scores show "N/A" with muted text and "No data available" message instead of progress bar
+- Updated header to show neighbourhood name instead of ID, subtitle changed to "Neighbourhood details"
+- Added `format_price/1` helper for comma-formatted dollar display in the avg_price list item
+- Removed score fields from the `.list` component (moved to score cards), kept description, avg_price, notes in `.list`
+- Uses daisyUI `card` component with Tailwind grid (3-column on sm+, 1-column on mobile)
+- All 110 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search_web/live/neighbourhood_live/show.ex` — complete redesign of show page with score cards
+- **Learnings for future iterations:**
+  - daisyUI `card` + `card-body` provides a clean card container; `progress` element with `progress-success`/`progress-warning`/`progress-error` classes gives color-coded progress bars
+  - Score color thresholds use percentage of max value (not absolute) — walkability/transit are out of 100, school_rating is out of 10
+  - `defp score_card(assigns)` pattern with `attr` declarations works for private component functions within a LiveView module
+  - Integer formatting with commas: `Integer.to_string |> String.reverse |> String.replace(~r/.{3}(?=.)/, "\\0,") |> String.reverse`
+  - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
+---
+
+## 2026-01-31 - US-017
+- Linked neighbourhood show page to its filtered listings with computed average price
+- Added `Listings.average_price_for_neighbourhood/1` — Ecto aggregate query computing avg price of active listings with non-nil price, rounded to integer
+- Added `Listings.listings_for_neighbourhood/1` — returns all listings for a neighbourhood ordered by newest first
+- Updated neighbourhood show page to display:
+  - Computed average active listing price (replacing the static `avg_price` field)
+  - Listings table with address, price, bedrooms, bathrooms, status columns
+  - Listing count in the section header
+  - Empty state message when no listings exist
+  - "View all listings in this neighbourhood →" link that navigates to `/listings?neighbourhood_id={id}`
+- The link to filtered listings uses the existing URL param persistence from US-014
+- Listings table rows are clickable, navigating to the individual listing show page
+- All 110 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search/listings.ex` — added `average_price_for_neighbourhood/1` and `listings_for_neighbourhood/1`
+  - `lib/calgary_home_search_web/live/neighbourhood_live/show.ex` — added listings section, computed avg price, neighbourhood link
+- **Learnings for future iterations:**
+  - `Repo.aggregate(:avg, :price)` returns a `Decimal` or `nil` — use `round/1` to convert to integer for `format_price/1` compatibility
+  - The `.table` component works with plain lists (not just streams) — pass `row_id` function for unique row IDs and use `:let={item}` directly (no tuple destructuring)
+  - `~p"/listings?neighbourhood_id=#{id}"` correctly generates the URL that ListingLive.Index's `handle_params/3` reads to apply the neighbourhood filter
+  - The neighbourhood's `avg_price` schema field is a static/manually-set value — the computed average from active listings provides more accurate live data
   - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
 ---

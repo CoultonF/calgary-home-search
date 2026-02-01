@@ -1,6 +1,7 @@
 defmodule CalgaryHomeSearchWeb.NeighbourhoodLive.Show do
   use CalgaryHomeSearchWeb, :live_view
 
+  alias CalgaryHomeSearch.Listings
   alias CalgaryHomeSearch.Neighbourhoods
 
   @impl true
@@ -46,11 +47,43 @@ defmodule CalgaryHomeSearchWeb.NeighbourhoodLive.Show do
 
       <.list>
         <:item title="Description">{@neighbourhood.description}</:item>
-        <:item title="Avg price">
-          {format_price(@neighbourhood.avg_price)}
+        <:item title="Avg active listing price">
+          {format_price(@computed_avg_price)}
         </:item>
         <:item title="Notes">{@neighbourhood.notes}</:item>
       </.list>
+
+      <div class="mt-8">
+        <div class="flex items-center justify-between mb-4">
+          <h2 class="text-lg font-semibold">
+            Listings <span class="text-base-content/60 font-normal">({length(@listings)})</span>
+          </h2>
+          <.link
+            navigate={~p"/listings?neighbourhood_id=#{@neighbourhood.id}"}
+            class="link link-primary text-sm"
+          >
+            View all listings in this neighbourhood →
+          </.link>
+        </div>
+
+        <.table
+          :if={@listings != []}
+          id="neighbourhood-listings"
+          rows={@listings}
+          row_id={fn listing -> "listing-#{listing.id}" end}
+          row_click={fn listing -> JS.navigate(~p"/listings/#{listing}") end}
+        >
+          <:col :let={listing} label="Address">{listing.address}</:col>
+          <:col :let={listing} label="Price">{format_price(listing.price)}</:col>
+          <:col :let={listing} label="Bedrooms">{listing.bedrooms}</:col>
+          <:col :let={listing} label="Bathrooms">{listing.bathrooms}</:col>
+          <:col :let={listing} label="Status">{listing.status}</:col>
+        </.table>
+
+        <p :if={@listings == []} class="text-base-content/60 text-sm">
+          No listings in this neighbourhood yet.
+        </p>
+      </div>
     </Layouts.app>
     """
   end
@@ -124,9 +157,15 @@ defmodule CalgaryHomeSearchWeb.NeighbourhoodLive.Show do
 
   @impl true
   def mount(%{"id" => id}, _session, socket) do
+    neighbourhood = Neighbourhoods.get_neighbourhood!(id)
+    listings = Listings.listings_for_neighbourhood(id)
+    computed_avg_price = Listings.average_price_for_neighbourhood(id)
+
     {:ok,
      socket
      |> assign(:page_title, "Show Neighbourhood")
-     |> assign(:neighbourhood, Neighbourhoods.get_neighbourhood!(id))}
+     |> assign(:neighbourhood, neighbourhood)
+     |> assign(:listings, listings)
+     |> assign(:computed_avg_price, computed_avg_price)}
   end
 end
