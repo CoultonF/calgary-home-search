@@ -508,3 +508,25 @@
   - `env_file` with `required: false` in docker-compose.yml allows the `.env` file to be optional — useful for CI/CD where env vars are set directly
   - The committed Dockerfile from US-020 had `CMD ["bin/server"]` without migrations — the working tree had the correct `bin/migrate && bin/server` but it wasn't committed as part of that story
 ---
+
+## 2026-01-31 - US-022
+- Added Caddyfile for HTTPS reverse proxy to Phoenix app on port 4000
+- Caddy config features: automatic TLS via Let's Encrypt, PHX_HOST environment variable for domain, X-Forwarded-Proto/X-Forwarded-For/X-Real-IP headers for Phoenix force_ssl, WebSocket support for LiveView, gzip compression, security headers (X-Content-Type-Options, X-Frame-Options, Referrer-Policy), health check against /health endpoint
+- Created `scripts/backup_db.sh` — pg_dump-based backup script for PostgreSQL
+  - Runs pg_dump inside the docker compose postgres container, pipes through gzip
+  - Configurable via env vars: BACKUP_DIR (default: ./backups), BACKUP_RETAIN_DAYS (default: 30), POSTGRES_CONTAINER, POSTGRES_USER, POSTGRES_DB
+  - Auto-prunes backups older than retention period
+  - Verifies backup file is non-empty before considering success
+  - Includes cron example in header comments for scheduled backups
+- PHX_HOST was already configurable via environment variable in `config/runtime.exs` (line 61) and docker-compose.yml (`${PHX_HOST:-localhost}`)
+- All 110 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `Caddyfile` — new reverse proxy config for HTTPS termination
+  - `scripts/backup_db.sh` — new PostgreSQL backup script (executable)
+- **Learnings for future iterations:**
+  - Caddy automatically handles TLS certificate provisioning and renewal — no manual cert management needed
+  - Caddy's `{$ENV_VAR:default}` syntax reads environment variables at startup — same PHX_HOST var used by both Phoenix and Caddy
+  - The Phoenix app already has `force_ssl` with `rewrite_on: [:x_forwarded_proto]` in prod.exs — Caddy's `header_up X-Forwarded-Proto {scheme}` triggers Phoenix's HTTP→HTTPS redirect correctly
+  - `docker compose exec -T` (no TTY) is required for scripted pg_dump — without `-T`, the command fails in cron/non-interactive contexts
+  - Backup script uses `set -euo pipefail` for strict error handling — any failure (pg_dump, gzip, etc.) causes immediate exit with non-zero status
+---

@@ -335,7 +335,7 @@
         "Typecheck passes"
       ],
       "priority": 22,
-      "passes": false,
+      "passes": true,
       "notes": "Add a Caddyfile or nginx.conf to the project root. Keep backup strategy simple — a cron-based pg_dump script."
     }
   ]
