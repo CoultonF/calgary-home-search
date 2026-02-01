@@ -1,0 +1,10 @@
+{
+  "name": "calgary-home-search-scraper",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Playwright-based scraper for CalgaryHomeSearch, controlled via JSON-over-stdio protocol",
+  "main": "scraper.js",
+  "dependencies": {
+    "playwright": "^1.52.0"
+  }
+}
