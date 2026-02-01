@@ -49,23 +49,116 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
 
   @impl true
   def parse_listing(raw) do
-    # TODO: Map raw Realtor.ca JSON fields to listing params
-    Logger.info("RealtorCa.parse_listing called with: #{inspect(Map.keys(raw))}")
+    property = Map.get(raw, "Property", %{})
+    building = Map.get(raw, "Building", %{})
+    address_data = get_in(property, ["Address"]) || %{}
+
+    address = Map.get(address_data, "AddressText") || build_address(property)
+    price = parse_price(Map.get(property, "Price"))
+    bedrooms = parse_integer(Map.get(building, "Bedrooms"))
+    bathrooms = parse_float(Map.get(building, "BathroomTotal"))
+    sqft = parse_sqft(Map.get(building, "SizeInterior"))
+    lat = parse_float(Map.get(address_data, "Latitude"))
+    lng = parse_float(Map.get(address_data, "Longitude"))
+    listing_url = build_listing_url(raw)
 
     {:ok,
      %{
-       address: Map.get(raw, "Address"),
-       price: Map.get(raw, "Price"),
-       bedrooms: Map.get(raw, "Bedrooms"),
-       bathrooms: Map.get(raw, "Bathrooms"),
-       sqft: Map.get(raw, "SizeInterior"),
-       listing_url: Map.get(raw, "Url"),
+       address: address,
+       price: price,
+       bedrooms: bedrooms,
+       bathrooms: bathrooms,
+       sqft: sqft,
+       listing_url: listing_url,
        listing_source: "realtor_ca",
        status: "active",
-       lat: Map.get(raw, "Latitude"),
-       lng: Map.get(raw, "Longitude")
+       lat: lat,
+       lng: lng
      }}
   end
+
+  defp build_address(property) do
+    address_data = Map.get(property, "Address", %{})
+
+    [
+      Map.get(address_data, "StreetAddress"),
+      Map.get(address_data, "City"),
+      Map.get(address_data, "Province")
+    ]
+    |> Enum.reject(&is_nil/1)
+    |> Enum.join(", ")
+    |> case do
+      "" -> nil
+      addr -> addr
+    end
+  end
+
+  defp build_listing_url(raw) do
+    cond do
+      url = Map.get(raw, "RelativeURLEn") ->
+        "https://www.realtor.ca" <> url
+
+      id = Map.get(raw, "Id") ->
+        "https://www.realtor.ca/real-estate/#{id}"
+
+      mls = Map.get(raw, "MlsNumber") ->
+        "https://www.realtor.ca/real-estate/#{mls}"
+
+      true ->
+        nil
+    end
+  end
+
+  defp parse_price(nil), do: nil
+
+  defp parse_price(price) when is_binary(price) do
+    case price |> String.replace(~r/[^0-9]/, "") |> Integer.parse() do
+      {value, _} -> value
+      :error -> nil
+    end
+  end
+
+  defp parse_price(price) when is_integer(price), do: price
+  defp parse_price(_), do: nil
+
+  defp parse_integer(nil), do: nil
+
+  defp parse_integer(value) when is_binary(value) do
+    case Integer.parse(value) do
+      {int, _} -> int
+      :error -> nil
+    end
+  end
+
+  defp parse_integer(value) when is_integer(value), do: value
+  defp parse_integer(_), do: nil
+
+  defp parse_float(nil), do: nil
+
+  defp parse_float(value) when is_binary(value) do
+    case Float.parse(value) do
+      {float, _} -> float
+      :error -> nil
+    end
+  end
+
+  defp parse_float(value) when is_float(value), do: value
+  defp parse_float(value) when is_integer(value), do: value * 1.0
+  defp parse_float(_), do: nil
+
+  defp parse_sqft(nil), do: nil
+
+  defp parse_sqft(value) when is_binary(value) do
+    value
+    |> String.replace(~r/[^0-9.]/, "")
+    |> case do
+      "" -> nil
+      cleaned -> parse_integer(cleaned)
+    end
+  end
+
+  defp parse_sqft(value) when is_integer(value), do: value
+  defp parse_sqft(_), do: nil
 
   defp fetch_remaining_pages(start_page, total_pages, records_per_page)
        when start_page > total_pages do
