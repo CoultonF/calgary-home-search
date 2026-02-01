@@ -118,4 +118,18 @@ defmodule CalgaryHomeSearch.Neighbourhoods do
   def change_neighbourhood(%Neighbourhood{} = neighbourhood, attrs \\ %{}) do
     Neighbourhood.changeset(neighbourhood, attrs)
   end
+
+  @doc """
+  Returns a list of neighbourhoods matching the given IDs.
+
+  ## Examples
+
+      iex> get_neighbourhoods_by_ids(["id1", "id2"])
+      [%Neighbourhood{}, %Neighbourhood{}]
+
+  """
+  def get_neighbourhoods_by_ids(ids) when is_list(ids) do
+    from(n in Neighbourhood, where: n.id in ^ids, order_by: n.name)
+    |> Repo.all()
+  end
 end
