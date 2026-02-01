@@ -46,6 +46,10 @@
 - MapLive neighbourhood detail panel: `selected_neighbourhood` assign is a plain map with `:neighbourhood`, `:listing_count`, `:avg_price` keys — cleared when listing is selected and vice versa
 - Routes with literal path segments (e.g., `/compare`) must come BEFORE wildcard routes (e.g., `/:id`) in the router
 - `Neighbourhoods.get_neighbourhoods_by_ids/1` fetches multiple neighbourhoods by ID list — use for batch loading
+- Docker build: hexpm/elixir images use `hexpm/elixir:{elixir}-erlang-{otp}-ubuntu-{ubuntu_version}` format — verify tag exists with `docker manifest inspect` before using
+- Docker build: must run `mix compile` BEFORE `mix assets.deploy` — Phoenix LiveView colocated hooks (`phoenix-colocated/app_name`) are generated during compilation and esbuild needs them
+- Docker build: `tailwind` and `esbuild` deps have `runtime: Mix.env() == :dev` — must run `mix tailwind.install --if-missing` and `mix esbuild.install --if-missing` in the builder stage
+- `force_ssl` exclude option must be INSIDE the `force_ssl` keyword list, not a separate endpoint config key
 
 ## 2026-01-31 - US-001
 - Implemented `RealtorCa.fetch_listings/1` with full pagination and rate limiting
@@ -454,4 +458,28 @@
   - The compare table reuses `format_price/1` and `score_text_color/2` helpers (duplicated from show page) — could extract to a shared module if more views need them
   - `phx-change` on a standalone `<select>` with its own event name (`add_neighbourhood`) keeps it independent from the parent form
   - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
+---
+
+## 2026-01-31 - US-020
+- Fixed production Dockerfile multi-stage build to build and produce a working release image
+- **Key fixes:**
+  1. Updated base image from non-existent `hexpm/elixir:1.18.3-erlang-27.3-debian-bookworm-20250113-slim` to valid `hexpm/elixir:1.18.3-erlang-27.3.2-ubuntu-jammy-20250126`
+  2. Updated runner image from `debian:bookworm-20250113-slim` to `ubuntu:jammy-20250126`
+  3. Added `mix tailwind.install --if-missing` and `mix esbuild.install --if-missing` before asset build — these binaries aren't available in prod since the deps have `runtime: Mix.env() == :dev`
+  4. Moved `mix compile` before `mix assets.deploy` — Phoenix LiveView colocated hooks generate JS files during compilation that esbuild needs to bundle
+  5. Fixed `force_ssl` config in `prod.exs` — `exclude` option was at wrong nesting level (outside `force_ssl` keyword), moved inside so Docker healthchecks on localhost bypass SSL redirect
+  6. Added `.dockerignore` to exclude `.git`, `_build`, `deps`, `node_modules`, etc. for faster build context transfer
+- Final image: 127MB minimal runtime image, release binary runs correctly
+- `docker compose build` succeeds, image starts the Phoenix app
+- All 110 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `Dockerfile` — fixed base images, added tailwind/esbuild install, reordered compile before assets.deploy
+  - `config/prod.exs` — fixed `force_ssl` exclude option nesting
+  - `.dockerignore` — new file to optimize build context
+- **Learnings for future iterations:**
+  - hexpm/elixir Docker Hub tags: use `hexpm/elixir:{elixir}-erlang-{otp}-ubuntu-{ubuntu_version}` format — check tag availability with `docker manifest inspect` before committing
+  - Phoenix LiveView colocated hooks (`phoenix-colocated/app_name`) are generated during `mix compile` — must compile the project BEFORE running `mix assets.deploy` in Docker
+  - The `tailwind` and `esbuild` Mix deps have `runtime: Mix.env() == :dev` — they compile in all envs but binaries must be explicitly installed via `mix tailwind.install`/`mix esbuild.install` in production builds
+  - `force_ssl` in Phoenix endpoint config: the `exclude` option must be INSIDE the `force_ssl` keyword list, not at the same level as a separate endpoint config key
+  - `.dockerignore` significantly speeds up build context transfer by excluding `.git`, build artifacts, and dev/test files
 ---

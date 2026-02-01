@@ -1,0 +1,36 @@
+# Git
+.git
+.gitignore
+
+# Build artifacts
+_build
+deps
+node_modules
+assets/node_modules
+
+# Dev/test files
+.elixir_ls
+.formatter.exs
+.env
+.env.*
+!.env.example
+
+# Docker
+.dockerignore
+Dockerfile
+docker-compose.yml
+
+# IDE
+.vscode
+.idea
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Documentation and config
+*.md
+.claude
+tasks
+skills
+scripts

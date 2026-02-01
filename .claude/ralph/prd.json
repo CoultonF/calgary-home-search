@@ -305,7 +305,7 @@
         "Typecheck passes"
       ],
       "priority": 20,
-      "passes": false,
+      "passes": true,
       "notes": "Previous mix phx.gen.release --docker failed due to Docker Hub timeout. Manually fix the Dockerfile. Verify the existing Dockerfile and docker-compose.yml."
     },
     {
