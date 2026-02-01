@@ -177,7 +177,7 @@
         "Tests pass with mock runner"
       ],
       "priority": 10,
-      "passes": false,
+      "passes": true,
       "notes": "Realtor.ca detail pages have structured sections for property details, building info, land info, etc. lat/lng may be in a script tag with JSON-LD or embedded in the map iframe. Use evaluate() to extract JSON data from script tags if needed."
     },
     {

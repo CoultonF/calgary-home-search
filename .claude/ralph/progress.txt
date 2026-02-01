@@ -23,6 +23,10 @@
 - For stateful multi-call test sequences (e.g., pagination), use a SequenceMock GenServer that returns responses in order — the standard Mock returns the same response for matching calls
 - Playwright scraper `fetch_listings/1` starts its own runner via `runner.start_link(runner_opts)` and stops it in an `after` block — the runner lifecycle is per-scrape-run
 - Realtor.ca `parse_listing/1` handles string-keyed maps from JS evaluation (e.g., `"price_text"` → `"$750,000"`, `"bedrooms_text"` → `"3"`) — fields need text parsing
+- Realtor.ca detail page extraction: navigate → wait_for_selector (15s) → evaluate(@extract_detail_js) — 3 SequenceMock calls per listing in tests
+- `fetch_details: false` option in RealtorCa.fetch_listings/1 skips detail pages — use in tests that only test search flow
+- Detail data merged into search stubs via `Map.put_new` — stub values preserved, detail adds new fields (sqft, lat/lng, year_built, etc.)
+- `parse_listing/1` returns `price_history` (list of date/price maps) — silently ignored by changeset, available for `record_price_change` in worker
 - Use `Listings.upsert_listing/1` (not `create_listing/1`) when ingesting scraped data — it uses `on_conflict: {:replace, [all data fields]}` with `conflict_target: {:unsafe_fragment, ~s<(mls_id) WHERE mls_id IS NOT NULL>}`
 - The `listings` table has a unique partial index on `listing_url` (WHERE listing_url IS NOT NULL) for upsert support — **must use `{:unsafe_fragment, ...}` for conflict_target with partial indexes**, not just `:listing_url`
 - For HTTP testing with Req, use `Req.Test.stub/2` + `Req.Test.json/2` and pass `req_options: [plug: {Req.Test, ModuleName}]` through adapter opts
@@ -774,4 +778,35 @@
   - `scrape_search_results` returns a plain list instead of `{:ok, list}` to simplify concatenation in the caller — errors return empty list `[]`
   - SequenceMock is the preferred test mock for multi-step flows (two passes × multiple commands each) — the standard Mock can't handle the same command returning different results in different passes
   - US-010 will add detail page extraction for each listing stub
+---
+
+## 2026-02-01 - US-010 (playwright-listing-scrapers branch)
+- Implemented Realtor.ca detail page extraction for each listing stub
+- Added `@extract_detail_js` JavaScript to extract comprehensive property data from detail pages: address, price, MLS, beds, baths, sqft, lot size, year built, property tax, parking, days on market, property type, sold price, sold date, original list price
+- Lat/lng extraction via three methods: JSON-LD structured data, meta tags, and inline script scanning
+- Price history extraction from detail page tables/lists
+- Added `fetch_details_for_listings/4` — iterates over listing stubs, navigating to each detail page URL with 3-second rate limiting
+- Added `fetch_detail_page/5` — navigates to detail URL, waits for content selector, evaluates extraction JS; returns `{:ok, detail}` or `{:error, reason}`
+- Added `merge_detail_into_stub/2` — merges detail data into stub using `Map.put_new` (stub values preserved, detail adds new fields)
+- Added `fetch_details: true/false` option to `fetch_listings/1` (default: true) — allows skipping detail pages in tests
+- Updated `parse_listing/1` to handle all new detail fields: sqft, lot_size_sqft, year_built, property_tax, parking_spaces, days_on_market, lat, lng, original_list_price, sold_date, price_history
+- Added parsing helpers: `parse_coordinate/1` (float/int/string → float), `parse_lot_size/1` (sqft or acres → sqft integer), `parse_date/1` (ISO, MM/DD/YYYY, Month DD YYYY formats), `parse_price_history/1`
+- Sold listings: detail page `sold_price_text` preferred over card price when available
+- Failed detail page loads log warning and skip (don't abort entire scrape) — graceful degradation
+- 24 new tests (187 total), all passing:
+  - **parse_listing** (28 tests): existing + detail page fields, lat/lng float/string, lot size sqft/acres, sold date formats (ISO/MDY/MMDDYYYY), detail sold_price preference, price_history preservation
+  - **fetch_listings with detail** (8 tests): single listing detail, multiple listings, failed detail skip, no URL skip, fetch_details false, extraction error, merge preserving stub values, sold listing enrichment
+  - **upsert** (5 tests): existing + detail page data upsert
+- Files changed:
+  - `lib/calgary_home_search/scrapers/realtor_ca.ex` — detail page JS, fetch/merge functions, parse_listing update, new parsing helpers
+  - `test/calgary_home_search/scrapers/realtor_ca_test.exs` — 24 new tests, existing tests updated with `fetch_details: false`
+- **Learnings for future iterations:**
+  - Detail page extraction uses `Map.put_new` to merge detail data into stubs — this preserves search card values (address, price) while adding detail-only fields (sqft, lat/lng, etc.)
+  - The `fetch_details: false` option is essential for existing fetch_listings tests that don't include detail page sequences in their SequenceMock
+  - Detail page flow per listing: navigate → wait_for_selector (15s timeout) → evaluate(@extract_detail_js) — 3 SequenceMock calls per listing
+  - Lat/lng extraction is best attempted via JSON-LD first (most reliable), then meta tags, then script content scanning
+  - `parse_date/1` handles ISO (YYYY-MM-DD), US (MM/DD/YYYY), and text (Month DD, YYYY / Mon DD, YYYY) formats — covers most real estate site date formats
+  - `parse_lot_size/1` detects "acre" in text and converts to sqft (× 43,560) — Realtor.ca lot sizes may be in either unit
+  - The `price_history` field is returned in parsed output but silently ignored by `Listing.changeset/2` — it's available for the ScrapeListings worker (US-013) to use with `record_price_change`
+  - US-011 will implement the HouseSigma Playwright scraper with login and search results
 ---
