@@ -17,7 +17,8 @@
 - Listing schema expects: address (required), price (integer), bedrooms (integer), bathrooms (float), sqft (integer), listing_url, listing_source, status, lat/lng (floats), mls_id (string), property_type (string), year_built (integer), lot_size_sqft (integer), parking_spaces (integer), property_tax (integer), days_on_market (integer), sold_price (integer), sold_date (date), original_list_price (integer)
 - The `listings` table has a unique partial index on `mls_id` (WHERE mls_id IS NOT NULL) for MLS-based deduplication
 - Realtor.ca Playwright scraper uses `evaluate()` with JS to extract listing data from DOM — CSS selectors alone are unreliable on the dynamic React UI
-- Realtor.ca search URL uses hash-fragment parameters: `https://www.realtor.ca/map#ZoomLevel=11&LatitudeMax=51.21&...&PriceMin=700000&PriceMax=850000&PropertyTypeGroupID=1&TransactionTypeId=2`
+- Realtor.ca search URL uses hash-fragment parameters: `https://www.realtor.ca/map#ZoomLevel=11&LatitudeMax=51.21&...&PriceMin=700000&PriceMax=850000&PropertyTypeGroupID=1&TransactionTypeId=2` — TransactionTypeId=2 is "For Sale", TransactionTypeId=3 is "Recently Sold"
+- Realtor.ca `fetch_listings/1` runs two search passes (active + sold) within a single browser session — results tagged with `_status` field for `parse_listing/1` to determine status and sold_price
 - Realtor.ca Playwright scraper paginates by detecting/clicking next-page button via JS evaluation, with 3-second rate limiting
 - For stateful multi-call test sequences (e.g., pagination), use a SequenceMock GenServer that returns responses in order — the standard Mock returns the same response for matching calls
 - Playwright scraper `fetch_listings/1` starts its own runner via `runner.start_link(runner_opts)` and stops it in an `after` block — the runner lifecycle is per-scrape-run
@@ -747,4 +748,30 @@
   - `parse_listing/1` now handles string-keyed maps (from JS evaluation) rather than the nested API JSON format — fields like `price_text`, `bedrooms_text`, `bathrooms_text` contain raw text that needs parsing
   - The `@results_container_selector` is used with `wait_for_selector` to wait for page content to load, but failures are non-fatal (results may already be loaded)
   - US-009 will add sold listings search by running a second pass with a different transaction type
+---
+
+## 2026-02-01 - US-009 (playwright-listing-scrapers branch)
+- Added dual-pass search to RealtorCa: 'For Sale' (active, TransactionTypeId=2) and 'Recently Sold' (TransactionTypeId=3)
+- `fetch_listings/1` now runs both passes within a single browser session, combining results
+- Each listing from the extraction is tagged with `_status` ("active" or "sold") before being returned
+- `parse_listing/1` reads `_status` to set listing status and populate `sold_price` for sold listings
+- Sold listings have `sold_price` set to the displayed price (same as `price`) and status `"sold"`
+- Active listings retain `status: "active"` and `sold_price: nil`
+- Rate limiting applies between passes (configurable via `rate_limit_ms` opt, defaulting to 3s)
+- Partial failure resilience: if one pass fails (navigation timeout), the other pass's results are still returned
+- Renamed `@search_url` to `@active_search_url` and added `@sold_search_url`; both accept overrides via opts
+- `scrape_search_results/5` now returns a plain list (not `{:ok, list}` tuple) so results can be concatenated cleanly
+- Tests rewritten to use SequenceMock exclusively for fetch_listings (since two-pass flow needs ordered responses)
+- Removed unused Mock alias and JS helper functions from tests (SequenceMock doesn't need expression matching)
+- 22 tests: 14 parse_listing (11 existing + 3 sold/active/default status), 8 fetch_listings (two-pass flow, pagination, empty results, partial failure, runner start failure, extraction errors, status tagging), 4 upsert (existing + sold listing upsert)
+- All 163 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search/scrapers/realtor_ca.ex` — two-pass search, status tagging, sold_price in parse_listing
+  - `test/calgary_home_search/scrapers/realtor_ca_test.exs` — rewritten for two-pass flow with SequenceMock, sold listing tests
+- **Learnings for future iterations:**
+  - Realtor.ca TransactionTypeId=2 is "For Sale", TransactionTypeId=3 is "Recently Sold" — same URL structure with different param value
+  - The `_status` key (prefixed with underscore to avoid collision with page-extracted data) is an internal tagging mechanism used between `fetch_listings` and `parse_listing`
+  - `scrape_search_results` returns a plain list instead of `{:ok, list}` to simplify concatenation in the caller — errors return empty list `[]`
+  - SequenceMock is the preferred test mock for multi-step flows (two passes × multiple commands each) — the standard Mock can't handle the same command returning different results in different passes
+  - US-010 will add detail page extraction for each listing stub
 ---

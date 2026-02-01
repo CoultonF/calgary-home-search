@@ -158,7 +158,7 @@
         "Tests pass with mock runner"
       ],
       "priority": 9,
-      "passes": false,
+      "passes": true,
       "notes": "Realtor.ca has a transaction type toggle between 'For Sale' and 'Recently Sold'. The sold search may use different URL params or require clicking a different tab. Sold listings display sold price and sold date on the cards."
     },
     {

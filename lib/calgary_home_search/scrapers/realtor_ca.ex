@@ -2,10 +2,11 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
   @moduledoc """
   Scraper adapter for Realtor.ca listings using Playwright browser automation.
 
-  Navigates to the Realtor.ca map search page with Calgary filters
-  (price $700K-$850K, residential property types, For Sale) and extracts
+  Runs two search passes: 'For Sale' (active) and 'Recently Sold', both with
+  Calgary filters (price $700K-$850K, residential property types). Extracts
   listing data from search result cards. Paginates by clicking the next-page
-  button and waiting for content to reload.
+  button and waiting for content to reload. Sold listings have status set to
+  "sold" with sold_price populated.
   """
 
   @behaviour CalgaryHomeSearch.Scrapers.Scraper
@@ -21,9 +22,11 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
   # Realtor.ca map search URL with Calgary filters:
   # - Price: $700K-$850K
   # - Property types: single family (1), townhouse/row (16)
-  # - Transaction type: For Sale (2)
+  # - Transaction type: For Sale (2) / Recently Sold (3)
   # - Location: Calgary area bounding box
-  @search_url "https://www.realtor.ca/map#ZoomLevel=11&LatitudeMax=51.21&LongitudeMax=-113.86&LatitudeMin=50.84&LongitudeMin=-114.32&Sort=6-D&PropertyTypeGroupID=1&TransactionTypeId=2&PriceMin=700000&PriceMax=850000&Currency=CAD"
+  @active_search_url "https://www.realtor.ca/map#ZoomLevel=11&LatitudeMax=51.21&LongitudeMax=-113.86&LatitudeMin=50.84&LongitudeMin=-114.32&Sort=6-D&PropertyTypeGroupID=1&TransactionTypeId=2&PriceMin=700000&PriceMax=850000&Currency=CAD"
+
+  @sold_search_url "https://www.realtor.ca/map#ZoomLevel=11&LatitudeMax=51.21&LongitudeMax=-113.86&LatitudeMin=50.84&LongitudeMin=-114.32&Sort=6-D&PropertyTypeGroupID=1&TransactionTypeId=3&PriceMin=700000&PriceMax=850000&Currency=CAD"
 
   # CSS selector for Realtor.ca results container (used to wait for page load)
   @results_container_selector "[class*='listingCardList'], [class*='resultsGallery'], #listInnerContainer, .cardCon"
@@ -151,15 +154,25 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
   def fetch_listings(opts \\ []) do
     runner = Keyword.get(opts, :runner, @default_runner)
     rate_limit_ms = Keyword.get(opts, :rate_limit_ms, @rate_limit_ms)
-    search_url = Keyword.get(opts, :search_url, @search_url)
+    active_url = Keyword.get(opts, :active_search_url, @active_search_url)
+    sold_url = Keyword.get(opts, :sold_search_url, @sold_search_url)
 
     Logger.info("RealtorCa: Starting Playwright-based fetch_listings")
 
     case runner.start_link(Keyword.get(opts, :runner_opts, [])) do
       {:ok, pid} ->
         try do
-          result = scrape_search_results(runner, pid, search_url, rate_limit_ms)
-          result
+          # Pass 1: Active (For Sale) listings
+          active_results = scrape_search_results(runner, pid, active_url, rate_limit_ms, "active")
+
+          # Rate limit between passes
+          Process.sleep(rate_limit_ms)
+
+          # Pass 2: Recently Sold listings
+          sold_results = scrape_search_results(runner, pid, sold_url, rate_limit_ms, "sold")
+
+          # Combine both passes
+          {:ok, active_results ++ sold_results}
         after
           runner.stop(pid)
         end
@@ -170,20 +183,32 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
     end
   end
 
-  defp scrape_search_results(runner, pid, search_url, rate_limit_ms) do
-    # Navigate to search page
-    Logger.info("RealtorCa: Navigating to search page")
+  defp scrape_search_results(runner, pid, search_url, rate_limit_ms, listing_status) do
+    Logger.info("RealtorCa: Navigating to #{listing_status} search page")
 
     case runner.navigate(pid, search_url, timeout: 30_000) do
       {:ok, _} ->
         # Wait for results to load
         wait_for_results(runner, pid)
+
         # Extract listings from all pages
-        extract_all_pages(runner, pid, rate_limit_ms, [], 1)
+        case extract_all_pages(runner, pid, rate_limit_ms, [], 1) do
+          {:ok, listings} ->
+            # Tag each listing with status
+            Enum.map(listings, fn listing ->
+              Map.put(listing, "_status", listing_status)
+            end)
+
+          _ ->
+            []
+        end
 
       {:error, reason} ->
-        Logger.error("RealtorCa: Failed to navigate to search page: #{inspect(reason)}")
-        {:ok, []}
+        Logger.error(
+          "RealtorCa: Failed to navigate to #{listing_status} search page: #{inspect(reason)}"
+        )
+
+        []
     end
   end
 
@@ -258,21 +283,31 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
     property_type = Map.get(raw, "property_type")
     mls_id = Map.get(raw, "mls_id")
     listing_url = build_listing_url(raw)
+    status = Map.get(raw, "_status", "active")
+
+    # For sold listings, the displayed price is the sold price
+    {listing_price, sold_price} =
+      if status == "sold" do
+        {price, price}
+      else
+        {price, nil}
+      end
 
     {:ok,
      %{
        address: address,
-       price: price,
+       price: listing_price,
        bedrooms: bedrooms,
        bathrooms: bathrooms,
        sqft: nil,
        listing_url: listing_url,
        listing_source: "realtor_ca",
-       status: "active",
+       status: status,
        lat: nil,
        lng: nil,
        mls_id: mls_id,
-       property_type: property_type
+       property_type: property_type,
+       sold_price: sold_price
      }}
   end
 
