@@ -22,6 +22,24 @@ defmodule CalgaryHomeSearchWeb.ListingLive.Index do
         <.form for={@filter_form} id="filter-form" phx-change="filter">
           <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
             <.input
+              field={@filter_form[:address]}
+              type="text"
+              label="Search by address"
+              placeholder="Enter address..."
+              phx-debounce="300"
+            />
+            <.input
+              field={@filter_form[:sort]}
+              type="select"
+              label="Sort by"
+              prompt="Default"
+              options={[
+                {"Price (low to high)", "price_asc"},
+                {"Price (high to low)", "price_desc"},
+                {"Newest first", "newest"}
+              ]}
+            />
+            <.input
               field={@filter_form[:status]}
               type="select"
               label="Status"
@@ -131,6 +149,8 @@ defmodule CalgaryHomeSearchWeb.ListingLive.Index do
 
   defp default_filters do
     %{
+      "address" => "",
+      "sort" => "",
       "status" => "",
       "price_min" => "",
       "price_max" => "",
@@ -141,6 +161,8 @@ defmodule CalgaryHomeSearchWeb.ListingLive.Index do
 
   defp normalize_filters(params) do
     %{
+      "address" => Map.get(params, "address", ""),
+      "sort" => Map.get(params, "sort", ""),
       "status" => Map.get(params, "status", ""),
       "price_min" => Map.get(params, "price_min", ""),
       "price_max" => Map.get(params, "price_max", ""),
