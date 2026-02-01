@@ -263,6 +263,80 @@ defmodule CalgaryHomeSearch.Listings do
   end
 
   @doc """
+  Assigns a listing to a neighbourhood based on its lat/lng using PostGIS ST_Contains.
+
+  Takes a listing struct with lat and lng set. Runs a spatial query against all
+  neighbourhood geometries and updates the listing's neighbourhood_id if a match
+  is found. Returns {:ok, listing} on success or {:ok, :no_match} if the point
+  falls outside all neighbourhood boundaries.
+
+  Listings without lat/lng are skipped with {:ok, :skipped}.
+  """
+  def assign_neighbourhood(%Listing{lat: lat, lng: lng} = listing)
+      when is_number(lat) and is_number(lng) do
+    alias CalgaryHomeSearch.Neighbourhoods.Neighbourhood
+
+    neighbourhood_id =
+      Neighbourhood
+      |> where(
+        [n],
+        fragment(
+          "ST_Contains(?, ST_SetSRID(ST_MakePoint(?, ?), 4326))",
+          n.geometry,
+          ^lng,
+          ^lat
+        )
+      )
+      |> select([n], n.id)
+      |> limit(1)
+      |> Repo.one()
+
+    case neighbourhood_id do
+      nil ->
+        {:ok, :no_match}
+
+      id ->
+        listing
+        |> Listing.changeset(%{neighbourhood_id: id})
+        |> Repo.update()
+    end
+  end
+
+  def assign_neighbourhood(%Listing{}), do: {:ok, :skipped}
+
+  @doc """
+  Batch-assigns all listings that have lat/lng but no neighbourhood_id.
+
+  Uses a single efficient SQL UPDATE with a subquery to match listings to
+  neighbourhoods using PostGIS ST_Contains. Returns the number of listings
+  updated.
+  """
+  def assign_all_neighbourhoods do
+    {count, _} =
+      Repo.query!(
+        """
+        UPDATE listings
+        SET neighbourhood_id = subquery.neighbourhood_id,
+            updated_at = NOW()
+        FROM (
+          SELECT l.id AS listing_id, n.id AS neighbourhood_id
+          FROM listings l
+          INNER JOIN neighbourhoods n
+            ON ST_Contains(n.geometry, ST_SetSRID(ST_MakePoint(l.lng, l.lat), 4326))
+          WHERE l.lat IS NOT NULL
+            AND l.lng IS NOT NULL
+            AND l.neighbourhood_id IS NULL
+        ) AS subquery
+        WHERE listings.id = subquery.listing_id
+        """,
+        []
+      )
+      |> then(fn %{num_rows: num_rows} -> {num_rows, nil} end)
+
+    {:ok, count}
+  end
+
+  @doc """
   Records a price history entry only if the price has changed.
 
   Looks up the most recent PriceHistory entry for the given listing_id and
