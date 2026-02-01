@@ -11,6 +11,8 @@ config :calgary_home_search,
   ecto_repos: [CalgaryHomeSearch.Repo],
   generators: [timestamp_type: :utc_datetime, binary_id: true]
 
+config :calgary_home_search, CalgaryHomeSearch.Repo, types: CalgaryHomeSearch.PostGISTypes
+
 # Configure the endpoint
 config :calgary_home_search, CalgaryHomeSearchWeb.Endpoint,
   url: [host: "localhost"],

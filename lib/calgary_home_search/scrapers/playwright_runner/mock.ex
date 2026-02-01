@@ -87,25 +87,22 @@ defmodule CalgaryHomeSearch.Scrapers.PlaywrightRunner.Mock do
     cond do
       # Exact match on {command, args}
       Map.has_key?(responses, {command, args}) ->
-        Map.get(responses, {command, args})
+        resolve(Map.get(responses, {command, args}), args)
 
-      # Command-only match (fallback)
+      # Command-only match with tuple key (legacy)
       Map.has_key?(responses, {command}) ->
-        Map.get(responses, {command})
+        resolve(Map.get(responses, {command}), args)
 
-      # Default: check for a function-based response
+      # Command-only match with string key
+      Map.has_key?(responses, command) ->
+        resolve(Map.get(responses, command), args)
+
       true ->
-        find_function_response(responses, command, args)
+        {:error, :no_mock_response}
     end
   end
 
-  defp find_function_response(responses, command, args) do
-    case Enum.find(responses, fn
-           {{^command, fun}, _} when is_function(fun) -> fun.(args)
-           _ -> false
-         end) do
-      {_, response} -> response
-      nil -> {:error, :no_mock_response}
-    end
-  end
+  defp resolve(fun, args) when is_function(fun, 1), do: fun.(args)
+  defp resolve({:ok, _} = result, _args), do: result
+  defp resolve({:error, _} = result, _args), do: result
 end

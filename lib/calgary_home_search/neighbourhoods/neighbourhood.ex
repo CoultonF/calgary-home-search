@@ -12,6 +12,7 @@ defmodule CalgaryHomeSearch.Neighbourhoods.Neighbourhood do
     field :school_rating, :integer
     field :avg_price, :integer
     field :notes, :string
+    field :geometry, Geo.PostGIS.Geometry
 
     has_many :listings, CalgaryHomeSearch.Listings.Listing
 

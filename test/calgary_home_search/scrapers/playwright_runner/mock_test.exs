@@ -148,6 +148,58 @@ defmodule CalgaryHomeSearch.Scrapers.PlaywrightRunner.MockTest do
     end
   end
 
+  describe "string-key command matching" do
+    test "matches on bare command string when exact args match not found" do
+      responses = %{
+        "navigate" => {:ok, "ok"},
+        "get_text" => {:ok, "Fallback Text"}
+      }
+
+      {:ok, pid} = Mock.start_link(responses: responses)
+
+      assert {:ok, "ok"} = Mock.navigate(pid, "https://any-url.com")
+      assert {:ok, "Fallback Text"} = Mock.get_text(pid, ".any-selector")
+
+      Mock.stop(pid)
+    end
+
+    test "exact match takes precedence over string-key match" do
+      responses = %{
+        "get_text" => {:ok, "Fallback"},
+        {"get_text", %{selector: ".specific"}} => {:ok, "Specific Match"}
+      }
+
+      {:ok, pid} = Mock.start_link(responses: responses)
+
+      assert {:ok, "Specific Match"} = Mock.get_text(pid, ".specific")
+      assert {:ok, "Fallback"} = Mock.get_text(pid, ".other")
+
+      Mock.stop(pid)
+    end
+  end
+
+  describe "function-based responses" do
+    test "calls function with args to produce response" do
+      responses = %{
+        "get_text" => fn
+          %{selector: ".price"} -> {:ok, "$750,000"}
+          %{selector: ".address"} -> {:ok, "123 Main St"}
+          _ -> {:error, "unknown selector"}
+        end,
+        "navigate" => fn _args -> {:ok, "ok"} end
+      }
+
+      {:ok, pid} = Mock.start_link(responses: responses)
+
+      assert {:ok, "ok"} = Mock.navigate(pid, "https://example.com")
+      assert {:ok, "$750,000"} = Mock.get_text(pid, ".price")
+      assert {:ok, "123 Main St"} = Mock.get_text(pid, ".address")
+      assert {:error, "unknown selector"} = Mock.get_text(pid, ".unknown")
+
+      Mock.stop(pid)
+    end
+  end
+
   describe "no match behavior" do
     test "returns error when no matching response exists" do
       {:ok, pid} = Mock.start_link(responses: %{})

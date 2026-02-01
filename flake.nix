@@ -10,6 +10,33 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
+
+        # Playwright Chromium runtime dependencies
+        playwrightDeps = with pkgs; [
+          glib
+          nss
+          nspr
+          atk
+          at-spi2-atk
+          at-spi2-core
+          cups
+          dbus
+          expat
+          libdrm
+          libxkbcommon
+          mesa
+          xorg.libX11
+          xorg.libXcomposite
+          xorg.libXdamage
+          xorg.libXext
+          xorg.libXfixes
+          xorg.libXrandr
+          xorg.libxcb
+          pango
+          cairo
+          alsa-lib
+          systemd # libudev
+        ];
       in
       {
         devShells.default = pkgs.mkShell {
@@ -31,12 +58,15 @@
             # Useful tools
             git
             curl
-          ];
+          ] ++ playwrightDeps;
 
           shellHook = ''
             export MIX_HOME="$PWD/.nix-mix"
             export HEX_HOME="$PWD/.nix-hex"
             export PATH="$MIX_HOME/bin:$MIX_HOME/escripts:$HEX_HOME/bin:$PATH"
+
+            # Playwright needs system libs on LD_LIBRARY_PATH
+            export LD_LIBRARY_PATH="${pkgs.lib.makeLibraryPath playwrightDeps}:$LD_LIBRARY_PATH"
 
             # Ensure mix tooling is available
             mix local.hex --if-missing --force 2>/dev/null

@@ -1,7 +1,8 @@
 const readline = require("readline");
-const { chromium } = require("playwright");
+const { chromium, webkit, firefox } = require("playwright");
 
 let browser = null;
+let context = null;
 let page = null;
 
 // Command queue to ensure sequential execution
@@ -59,8 +60,51 @@ async function handleCommand(id, command, args) {
   switch (command) {
     case "launch": {
       const headless = args.headless !== false;
-      browser = await chromium.launch({ headless });
-      const context = await browser.newContext();
+      const browserType = args.browser || "chromium";
+      const engines = { chromium, webkit, firefox };
+      const engine = engines[browserType] || chromium;
+
+      const launchArgs =
+        browserType === "chromium"
+          ? [
+              "--disable-blink-features=AutomationControlled",
+              "--disable-features=IsolateOrigins,site-per-process",
+              "--no-first-run",
+              "--no-default-browser-check",
+            ]
+          : [];
+
+      browser = await engine.launch({
+        headless,
+        args: launchArgs,
+      });
+
+      context = await browser.newContext({
+        userAgent:
+          args.user_agent ||
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        viewport: { width: 1920, height: 1080 },
+        locale: "en-US",
+        timezoneId: "America/Edmonton",
+      });
+
+      // Remove navigator.webdriver flag and other automation signals
+      await context.addInitScript(() => {
+        Object.defineProperty(navigator, "webdriver", {
+          get: () => undefined,
+        });
+        // Realistic plugins array
+        Object.defineProperty(navigator, "plugins", {
+          get: () => [1, 2, 3, 4, 5],
+        });
+        // Realistic languages
+        Object.defineProperty(navigator, "languages", {
+          get: () => ["en-US", "en"],
+        });
+        // Chrome runtime stub
+        window.chrome = { runtime: {} };
+      });
+
       page = await context.newPage();
       return "ok";
     }
