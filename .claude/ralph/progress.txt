@@ -9,13 +9,19 @@
 - PlaywrightRunner API: `start_link/1` (launches browser), `navigate/2`, `wait_for_selector/3`, `query_selector_all/2`, `get_text/2`, `get_attribute/3`, `evaluate/2`, `stop/1` — all return `{:ok, result}` or `{:error, reason}`
 - PlaywrightRunner accepts `:script_path`, `:node_path`, `:headless` opts in `start_link/1` — use `:script_path` in tests to point to the correct scraper.js location
 - PlaywrightRunner tests use `data:text/html,...` URLs to test browser operations without network access
+- PlaywrightRunner.Mock at `lib/calgary_home_search/scrapers/playwright_runner/mock.ex` — same API as PlaywrightRunner but returns canned responses from a `{command, args}` keyed map passed via `responses:` option in `start_link/1`
+- Scraper adapters accept `:runner` option in `fetch_listings/1` (defaults to `PlaywrightRunner`, set to `PlaywrightRunner.Mock` in tests) — pass `runner: Mock` with canned responses to test scrapers without a real browser
 - Scraper adapters implement `CalgaryHomeSearch.Scrapers.Scraper` behaviour with `fetch_listings/1` and `parse_listing/1` callbacks
 - Scraper adapters live in `lib/calgary_home_search/scrapers/` with workers in `workers/` subdirectory
 - All schemas use binary_id primary keys and UTC timestamps
 - Listing schema expects: address (required), price (integer), bedrooms (integer), bathrooms (float), sqft (integer), listing_url, listing_source, status, lat/lng (floats), mls_id (string), property_type (string), year_built (integer), lot_size_sqft (integer), parking_spaces (integer), property_tax (integer), days_on_market (integer), sold_price (integer), sold_date (date), original_list_price (integer)
 - The `listings` table has a unique partial index on `mls_id` (WHERE mls_id IS NOT NULL) for MLS-based deduplication
-- Realtor.ca API: POST to `https://api2.realtor.ca/Listing.svc/PropertySearch_Post` with form-encoded params, returns JSON with `Results` array and `Paging` object
-- Realtor.ca result JSON nesting: `Property.Address.AddressText` for address, `Property.Price` for price (string like "$500,000"), `Building.Bedrooms`/`Building.BathroomTotal`/`Building.SizeInterior` for property details, `Property.Address.Latitude`/`Longitude` for coordinates, `RelativeURLEn` for listing URL
+- Realtor.ca Playwright scraper uses `evaluate()` with JS to extract listing data from DOM — CSS selectors alone are unreliable on the dynamic React UI
+- Realtor.ca search URL uses hash-fragment parameters: `https://www.realtor.ca/map#ZoomLevel=11&LatitudeMax=51.21&...&PriceMin=700000&PriceMax=850000&PropertyTypeGroupID=1&TransactionTypeId=2`
+- Realtor.ca Playwright scraper paginates by detecting/clicking next-page button via JS evaluation, with 3-second rate limiting
+- For stateful multi-call test sequences (e.g., pagination), use a SequenceMock GenServer that returns responses in order — the standard Mock returns the same response for matching calls
+- Playwright scraper `fetch_listings/1` starts its own runner via `runner.start_link(runner_opts)` and stops it in an `after` block — the runner lifecycle is per-scrape-run
+- Realtor.ca `parse_listing/1` handles string-keyed maps from JS evaluation (e.g., `"price_text"` → `"$750,000"`, `"bedrooms_text"` → `"3"`) — fields need text parsing
 - Use `Listings.upsert_listing/1` (not `create_listing/1`) when ingesting scraped data — it uses `on_conflict: {:replace, [all data fields]}` with `conflict_target: {:unsafe_fragment, ~s<(mls_id) WHERE mls_id IS NOT NULL>}`
 - The `listings` table has a unique partial index on `listing_url` (WHERE listing_url IS NOT NULL) for upsert support — **must use `{:unsafe_fragment, ...}` for conflict_target with partial indexes**, not just `:listing_url`
 - For HTTP testing with Req, use `Req.Test.stub/2` + `Req.Test.json/2` and pass `req_options: [plug: {Req.Test, ModuleName}]` through adapter opts
@@ -682,4 +688,63 @@
   - `Process.flag(:trap_exit, true)` is needed in tests that kill linked processes to avoid the test process dying
   - `File.cwd!/0` is used for `default_script_path` since `Application.app_dir/1` points into `_build/` which doesn't contain the scripts directory
   - US-007 will create a Mock PlaywrightRunner for testing scrapers without a real browser
+---
+
+## 2026-02-01 - US-007 (playwright-listing-scrapers branch)
+- Created `CalgaryHomeSearch.Scrapers.PlaywrightRunner.Mock` GenServer module at `lib/calgary_home_search/scrapers/playwright_runner/mock.ex`
+- Mock implements the same API as PlaywrightRunner: `start_link/1`, `navigate/2`, `wait_for_selector/3`, `query_selector_all/2`, `get_text/2`, `get_attribute/3`, `evaluate/2`, `stop/1`
+- Mock accepts a `responses:` option in `start_link/1` — a map of `{command, args}` tuples to response values
+- Response matching: exact `{command, args}` match first, then command-only `{command}` fallback, then function-based match, finally `{:error, :no_mock_response}`
+- Added `:runner` option to both `RealtorCa.fetch_listings/1` and `HouseSigma.fetch_listings/1` (defaults to `PlaywrightRunner`, can be set to `Mock` in tests)
+- Wrote 13 tests covering all acceptance criteria:
+  - **start_link** (2): empty responses, with response map
+  - **navigate + get_text** (2): canned listing data, multi-step scraper flow with wait_for_selector + query_selector_all
+  - **get_attribute** (1): canned attribute value
+  - **evaluate** (2): string result, JSON data extraction
+  - **command-only fallback** (2): fallback matching, exact match takes precedence
+  - **no match** (1): returns `{:error, :no_mock_response}`
+  - **stop** (2): clean shutdown, already-stopped idempotent
+  - **scraper runner pattern** (1): demonstrates full scraper flow using Mock as PlaywrightRunner replacement
+- All 151 tests pass (138 existing + 13 new), typecheck passes, mix precommit passes
+- Files changed:
+  - `lib/calgary_home_search/scrapers/playwright_runner/mock.ex` — new Mock GenServer module
+  - `test/calgary_home_search/scrapers/playwright_runner/mock_test.exs` — new test suite
+  - `lib/calgary_home_search/scrapers/realtor_ca.ex` — added `:runner` option with `@default_runner`
+  - `lib/calgary_home_search/scrapers/house_sigma.ex` — added `:runner` option with `@default_runner`
+- **Learnings for future iterations:**
+  - The Mock module uses a simple `{command, args}` tuple-keyed map for response lookup — this is sufficient for testing scrapers since command args are known in advance
+  - Command-only fallback `{command}` is useful for mocking commands where you don't care about specific args (e.g., any `navigate` URL returns `"ok"`)
+  - Function-based matching with `{command, fn}` keys allows dynamic response selection based on args — useful for conditional mocking
+  - Both scraper modules now accept `:runner` option in `fetch_listings/1` — US-008+ will wire this into the actual Playwright-based scraping flow
+  - The Mock module location follows Elixir convention: `PlaywrightRunner.Mock` lives under `playwright_runner/mock.ex` directory
+  - US-008 will rewrite RealtorCa to use PlaywrightRunner (or Mock in tests) via the `:runner` option
+---
+
+## 2026-02-01 - US-008 (playwright-listing-scrapers branch)
+- Rewrote RealtorCa module to use PlaywrightRunner instead of Req/curl for scraping
+- Scraper navigates to Realtor.ca map search page with Calgary filters: price $700K-$850K, residential property types (PropertyTypeGroupID=1), For Sale (TransactionTypeId=2)
+- Uses JavaScript `evaluate()` to extract listing data from DOM: MLS ID, address, price, bedrooms, bathrooms, property type, listing URL
+- Paginates by detecting next-page button via JS evaluation and clicking it, with 3-second rate limiting between page navigations
+- Returns list of listing stub maps on success, empty list on zero results or navigation failure
+- `parse_listing/1` updated to handle Playwright-extracted format (string keys like `address`, `price_text`, `mls_id`, etc.)
+- Implements Scraper behaviour (`fetch_listings/1`, `parse_listing/1`)
+- Created SequenceMock GenServer for testing multi-page pagination (returns responses in order regardless of command type)
+- Created FailRunner module for testing runner startup failures
+- 20 tests covering all acceptance criteria:
+  - **parse_listing/1** (11 tests): field mapping, missing fields, empty data, price formats, URL building (full/relative/listing_id/mls_id fallback), bedroom/bathroom parsing with non-numeric chars
+  - **fetch_listings/1** (6 tests): single page with Mock, multi-page pagination with SequenceMock, empty results, navigation failure, runner start failure, extraction errors
+  - **upsert logic** (3 tests): create from Playwright data, update on duplicate mls_id, no duplicates on re-run
+- All 157 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search/scrapers/realtor_ca.ex` — complete rewrite from Req/curl to Playwright
+  - `test/calgary_home_search/scrapers/realtor_ca_test.exs` — rewritten tests using Mock and SequenceMock runners
+- **Learnings for future iterations:**
+  - The Mock's function-based matching returns the same response for all calls matching the function — for stateful multi-page pagination testing, a SequenceMock GenServer (responses returned in order) is more practical
+  - JavaScript `evaluate()` is the primary extraction mechanism — CSS selectors alone are unreliable on Realtor.ca's dynamic React-based UI
+  - Multiple CSS selectors are tried in fallback order for both listing cards and next-page buttons, since Realtor.ca class names may vary
+  - The search URL uses hash-fragment parameters (after `#`) for map view filters — ZoomLevel, LatitudeMax/Min, LongitudeMax/Min, PriceMin/Max, PropertyTypeGroupID, TransactionTypeId
+  - `runner.stop(pid)` is called in an `after` block in `fetch_listings/1` to ensure browser cleanup even on errors
+  - `parse_listing/1` now handles string-keyed maps (from JS evaluation) rather than the nested API JSON format — fields like `price_text`, `bedrooms_text`, `bathrooms_text` contain raw text that needs parsing
+  - The `@results_container_selector` is used with `wait_for_selector` to wait for page content to load, but failures are non-fatal (results may already be loaded)
+  - US-009 will add sold listings search by running a second pass with a different transaction type
 ---

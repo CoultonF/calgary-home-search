@@ -121,7 +121,7 @@
         "Tests pass"
       ],
       "priority": 7,
-      "passes": false,
+      "passes": true,
       "notes": "The mock is a simple GenServer that stores a response map and returns matching responses when called. This allows scraper tests to run without Playwright installed."
     },
     {
@@ -141,7 +141,7 @@
         "Tests pass with mock runner"
       ],
       "priority": 8,
-      "passes": false,
+      "passes": true,
       "notes": "Realtor.ca search URL format: https://www.realtor.ca/map#... with filter params. The search results page renders listing cards with data attributes or structured HTML containing MLS number, price, address, etc. Use evaluate() to extract structured data from the page if CSS selectors are insufficient. The existing RealtorCa module is at lib/calgary_home_search/scrapers/realtor_ca.ex — rewrite it."
     },
     {
