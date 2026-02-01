@@ -198,7 +198,7 @@
         "Tests pass with mock runner"
       ],
       "priority": 11,
-      "passes": false,
+      "passes": true,
       "notes": "HouseSigma requires a free account. Login page is at housesigma.com. After login, the map search page allows filtering by price range, property type, etc. The existing HouseSigma module is at lib/calgary_home_search/scrapers/house_sigma.ex — rewrite it. Keep reading credentials from the same config path."
     },
     {

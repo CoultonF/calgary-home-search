@@ -1,9 +1,12 @@
 defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
   @moduledoc """
-  Scraper adapter for HouseSigma listings.
+  Scraper adapter for HouseSigma listings using Playwright browser automation.
 
-  Uses Req for HTTP requests to interact with HouseSigma's web API (v5).
-  Requires authentication via email/password to access listing data.
+  Logs into HouseSigma with email/password credentials, then navigates to
+  Calgary search with filters for price $700K-$850K and house types: detached,
+  semi-detached, townhouse (excluding condos, apartments). Extracts listing data
+  from search result cards via JavaScript evaluation. Paginates through all
+  result pages.
 
   ## Configuration
 
@@ -11,203 +14,269 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
 
     - `HOUSE_SIGMA_EMAIL` — HouseSigma account email
     - `HOUSE_SIGMA_PASSWORD` — HouseSigma account password
-
-  ## API Flow
-
-  1. `POST /init/accesstoken/new` — obtain anonymous access token
-  2. `POST /init/app` — initialize session with province
-  3. `POST /auth/user/signin` — authenticate with credentials + access token
-  4. `POST /search/mapsearchv3/listing` — fetch map listing pins by area
-
-  ## Session Management
-
-  The adapter obtains an access token, optionally signs in with credentials,
-  then uses the token for subsequent listing API requests.
   """
 
   @behaviour CalgaryHomeSearch.Scrapers.Scraper
 
   require Logger
 
-  @api_base "https://housesigma.com/bkv2/api"
-  @access_token_url "#{@api_base}/init/accesstoken/new"
-  @init_app_url "#{@api_base}/init/app"
-  @signin_url "#{@api_base}/auth/user/signin"
-  @listing_url "#{@api_base}/search/mapsearchv3/listing"
-  @user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+  alias CalgaryHomeSearch.Scrapers.PlaywrightRunner
 
-  # Calgary bounding box for HouseSigma
-  @calgary_lat_min 50.84
-  @calgary_lat_max 51.21
-  @calgary_lng_min -114.32
-  @calgary_lng_max -113.86
+  @default_runner PlaywrightRunner
 
-  @api_salt "ZckdTeV3kGyZd80q"
-  @rate_limit_ms 2_000
+  @rate_limit_ms 3_000
 
-  @doc """
-  Obtains an access token and optionally signs in with credentials.
+  # HouseSigma URLs
+  @login_url "https://housesigma.com/web/en/user/login"
+  @search_url "https://housesigma.com/web/en/map?province=AB&city_id=267&municipality_id=0&community_id=0&house_type=D.,S.,R.&list_price_min=700000&list_price_max=850000&listing_days=0&sold_days=0&open_house_only=false&virtual_tour_only=false"
 
-  The access token is always obtained first (anonymous). If email/password
-  are configured, a signin is attempted to get a full session.
+  # CSS selector for the results container
+  @results_container_selector ".listing-card, [class*='listing-card'], [class*='listingCard'], .list-item, .property-card"
 
-  Returns:
-    - `{:ok, session}` — session map with `:access_token` key
-    - `{:error, reason}` — if access token or login fails
-  """
-  @spec login(keyword()) :: {:ok, map()} | {:error, term()}
-  def login(opts \\ []) do
-    req_options = Keyword.get(opts, :req_options, [])
+  # JavaScript to fill login form and submit
+  @login_js """
+  ((email, password) => {
+    // Try multiple selectors for email input
+    const emailSelectors = [
+      'input[type="email"]',
+      'input[name="email"]',
+      'input[placeholder*="email" i]',
+      'input[placeholder*="Email" i]',
+      '#email',
+      '#login-email'
+    ];
+    const passSelectors = [
+      'input[type="password"]',
+      'input[name="password"]',
+      'input[placeholder*="password" i]',
+      '#password',
+      '#login-password'
+    ];
+    const submitSelectors = [
+      'button[type="submit"]',
+      'button.login-btn',
+      'button[class*="login"]',
+      'button[class*="submit"]',
+      'input[type="submit"]',
+      'form button:not([type="button"])'
+    ];
 
-    with {:ok, access_token} <- get_access_token(req_options) do
-      # Initialize the app session with AB province
-      init_app(access_token, req_options)
-
-      config = Keyword.get(opts, :config, default_config())
-      email = Keyword.get(config, :email)
-      password = Keyword.get(config, :password)
-
-      if valid_credential?(email) and valid_credential?(password) do
-        case do_signin(email, password, access_token, req_options) do
-          {:ok, session} ->
-            {:ok, session}
-
-          {:error, reason} ->
-            Logger.warning(
-              "HouseSigma: Signin failed (#{inspect(reason)}), continuing with access token only"
-            )
-
-            {:ok, %{access_token: access_token}}
-        end
-      else
-        Logger.info("HouseSigma: No credentials configured, using access token only")
-        {:ok, %{access_token: access_token}}
-      end
-    end
-  end
-
-  defp valid_credential?(val), do: is_binary(val) and val != ""
-
-  defp get_access_token(req_options) do
-    req_opts =
-      Keyword.merge(
-        [
-          json: %{},
-          headers: base_headers(),
-          receive_timeout: 15_000
-        ],
-        req_options
-      )
-
-    case Req.post(@access_token_url, req_opts) do
-      {:ok, %Req.Response{status: 200, body: %{"status" => true, "data" => data}}} ->
-        token = Map.get(data, "access_token")
-
-        if token do
-          Logger.info("HouseSigma: Access token obtained")
-          {:ok, token}
-        else
-          Logger.error("HouseSigma: Access token response missing token")
-          {:error, :no_access_token}
-        end
-
-      {:ok, %Req.Response{status: 200, body: body}} ->
-        error = get_in(body, ["error", "message"]) || "unknown"
-        Logger.error("HouseSigma: Access token failed: #{error}")
-        {:error, {:access_token_failed, error}}
-
-      {:ok, %Req.Response{status: status}} ->
-        {:error, {:unexpected_status, status}}
-
-      {:error, reason} ->
-        Logger.error("HouseSigma: Access token request failed: #{inspect(reason)}")
-        {:error, {:request_failed, reason}}
-    end
-  end
-
-  defp init_app(access_token, req_options) do
-    req_opts =
-      Keyword.merge(
-        [
-          json: %{"lang" => "en_US", "province" => "AB"},
-          headers: auth_headers(access_token),
-          receive_timeout: 15_000
-        ],
-        req_options
-      )
-
-    case Req.post(@init_app_url, req_opts) do
-      {:ok, %Req.Response{status: 200}} ->
-        :ok
-
-      _ ->
-        Logger.warning("HouseSigma: init/app call failed, continuing anyway")
-        :ok
-    end
-  end
-
-  defp do_signin(email, password, access_token, req_options) do
-    body = %{
-      "email" => email,
-      "pass" => password,
-      "login_type" => "normal",
-      "token" => access_token
+    let emailInput = null;
+    for (const sel of emailSelectors) {
+      emailInput = document.querySelector(sel);
+      if (emailInput) break;
     }
 
-    req_opts =
-      Keyword.merge(
-        [
-          json: body,
-          headers: auth_headers(access_token),
-          receive_timeout: 15_000,
-          redirect: false
-        ],
-        req_options
-      )
+    let passInput = null;
+    for (const sel of passSelectors) {
+      passInput = document.querySelector(sel);
+      if (passInput) break;
+    }
 
-    case Req.post(@signin_url, req_opts) do
-      {:ok, %Req.Response{status: 200, body: %{"status" => true, "data" => data}}}
-      when is_map(data) ->
-        Logger.info("HouseSigma: Signin successful")
-        {:ok, %{access_token: access_token, user: data}}
+    let submitBtn = null;
+    for (const sel of submitSelectors) {
+      submitBtn = document.querySelector(sel);
+      if (submitBtn) break;
+    }
 
-      {:ok, %Req.Response{status: 200, body: body}} ->
-        error_msg = get_in(body, ["error", "message"]) || "unknown"
-        Logger.error("HouseSigma: Signin error: #{error_msg}")
-        {:error, {:signin_error, error_msg}}
+    if (!emailInput) return {error: 'email_input_not_found'};
+    if (!passInput) return {error: 'password_input_not_found'};
+    if (!submitBtn) return {error: 'submit_button_not_found'};
 
-      {:ok, %Req.Response{status: status, body: body}} ->
-        Logger.error("HouseSigma: Signin failed with status #{status}: #{inspect(body)}")
-        {:error, {:signin_failed, status}}
+    // Set values using native input setter to trigger React/Vue change detection
+    const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
+      window.HTMLInputElement.prototype, 'value'
+    ).set;
+    nativeInputValueSetter.call(emailInput, email);
+    emailInput.dispatchEvent(new Event('input', {bubbles: true}));
+    emailInput.dispatchEvent(new Event('change', {bubbles: true}));
 
-      {:error, reason} ->
-        Logger.error("HouseSigma: Signin request failed: #{inspect(reason)}")
-        {:error, {:request_failed, reason}}
-    end
-  end
+    nativeInputValueSetter.call(passInput, password);
+    passInput.dispatchEvent(new Event('input', {bubbles: true}));
+    passInput.dispatchEvent(new Event('change', {bubbles: true}));
 
-  @doc """
-  Builds request headers with Bearer authentication.
+    submitBtn.click();
+    return {success: true};
+  })
   """
-  @spec session_headers(map()) :: [{String.t(), String.t()}]
-  def session_headers(%{access_token: token}) when is_binary(token) do
-    auth_headers(token)
-  end
 
-  def session_headers(_), do: base_headers()
+  # JavaScript to extract listing data from search results
+  @extract_listings_js """
+  (() => {
+    const listings = [];
+    const cardSelectors = [
+      '.listing-card',
+      '[class*="listing-card"]',
+      '[class*="listingCard"]',
+      '.list-item',
+      '.property-card',
+      '[class*="property-card"]',
+      '[data-listing-id]'
+    ];
 
-  @default_runner CalgaryHomeSearch.Scrapers.PlaywrightRunner
+    let cards = [];
+    for (const sel of cardSelectors) {
+      cards = document.querySelectorAll(sel);
+      if (cards.length > 0) break;
+    }
+
+    cards.forEach(card => {
+      try {
+        const listing = {};
+
+        // MLS ID
+        const mlsEl = card.querySelector('[class*="mls"], [class*="MLS"]');
+        if (mlsEl) {
+          listing.mls = mlsEl.textContent.trim().replace(/^MLS[®#:\\s]*/i, '');
+        }
+
+        // Address
+        const addrEl = card.querySelector('[class*="address"], [class*="Address"], .addr');
+        if (addrEl) {
+          listing.address = addrEl.textContent.trim();
+        }
+
+        // Price — look for list price or sold price
+        const priceEl = card.querySelector('[class*="price"], [class*="Price"]');
+        if (priceEl) {
+          const priceText = priceEl.textContent.trim();
+          listing.list_price = priceText;
+        }
+
+        // Bedrooms
+        const bedEl = card.querySelector('[class*="bed"], [class*="Bed"]');
+        if (bedEl) {
+          listing.bedroom = bedEl.textContent.trim();
+        }
+
+        // Bathrooms
+        const bathEl = card.querySelector('[class*="bath"], [class*="Bath"]');
+        if (bathEl) {
+          listing.bathroom = bathEl.textContent.trim();
+        }
+
+        // Property type
+        const typeEl = card.querySelector('[class*="type"], [class*="Type"]');
+        if (typeEl) {
+          listing.property_type = typeEl.textContent.trim();
+        }
+
+        // Square footage
+        const sqftEl = card.querySelector('[class*="area"], [class*="sqft"], [class*="size"]');
+        if (sqftEl) {
+          listing.house_area = sqftEl.textContent.trim();
+        }
+
+        // Listing ID — from data attribute or link
+        const listingId = card.getAttribute('data-listing-id') || card.dataset?.listingId;
+        if (listingId) {
+          listing.id_listing = listingId;
+        }
+
+        // Link element for listing URL
+        const linkEl = card.querySelector('a[href*="listing"]');
+        if (linkEl) {
+          const href = linkEl.href;
+          if (!listing.id_listing) {
+            const match = href.match(/id_listing=([^&]+)/);
+            if (match) listing.id_listing = match[1];
+          }
+        }
+
+        // Lat/Lng from data attributes
+        if (card.dataset?.lat) listing.lat = card.dataset.lat;
+        if (card.dataset?.lng) listing.lng = card.dataset.lng;
+
+        if (listing.address || listing.mls || listing.id_listing) {
+          listings.push(listing);
+        }
+      } catch(e) {
+        // Skip this card on error
+      }
+    });
+
+    return listings;
+  })()
+  """
+
+  # JavaScript to check for next page button
+  @check_next_page_js """
+  (() => {
+    const selectors = [
+      'button.next-page:not(:disabled):not(.disabled)',
+      '[class*="pagination"] a.next:not(.disabled)',
+      '[class*="pagination"] button:last-child:not(:disabled)',
+      'a[aria-label="Next"]:not(.disabled)',
+      'button[aria-label="Next"]:not(:disabled)',
+      '.pagination .next:not(.disabled)',
+      'li.next:not(.disabled) a'
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el) return true;
+    }
+    return false;
+  })()
+  """
+
+  # JavaScript to click next page button
+  @click_next_page_js """
+  (() => {
+    const selectors = [
+      'button.next-page:not(:disabled):not(.disabled)',
+      '[class*="pagination"] a.next:not(.disabled)',
+      '[class*="pagination"] button:last-child:not(:disabled)',
+      'a[aria-label="Next"]:not(.disabled)',
+      'button[aria-label="Next"]:not(:disabled)',
+      '.pagination .next:not(.disabled)',
+      'li.next:not(.disabled) a'
+    ];
+    for (const sel of selectors) {
+      const el = document.querySelector(sel);
+      if (el) {
+        el.click();
+        return true;
+      }
+    }
+    return false;
+  })()
+  """
 
   @impl true
   def fetch_listings(opts \\ []) do
-    Logger.info("HouseSigma: Starting fetch_listings")
-    # :runner option for future Playwright-based scraping (US-011+)
-    _runner = Keyword.get(opts, :runner, @default_runner)
-    req_options = Keyword.get(opts, :req_options, [])
+    runner = Keyword.get(opts, :runner, @default_runner)
     rate_limit_ms = Keyword.get(opts, :rate_limit_ms, @rate_limit_ms)
+    config = Keyword.get(opts, :config, default_config())
+    search_url = Keyword.get(opts, :search_url, @search_url)
 
-    with {:ok, session} <- login(opts) do
-      fetch_listing_pins(session, req_options, rate_limit_ms)
+    Logger.info("HouseSigma: Starting Playwright-based fetch_listings")
+
+    case runner.start_link(Keyword.get(opts, :runner_opts, [])) do
+      {:ok, pid} ->
+        try do
+          # Step 1: Login (if credentials available)
+          login_result = do_login(runner, pid, config, rate_limit_ms)
+
+          case login_result do
+            {:ok, _} ->
+              # Step 2: Navigate to search and extract listings
+              results = scrape_search_results(runner, pid, search_url, rate_limit_ms)
+              {:ok, results}
+
+            {:error, reason} ->
+              Logger.error(
+                "HouseSigma: Login failed: #{inspect(reason)}, returning empty results"
+              )
+
+              {:ok, []}
+          end
+        after
+          runner.stop(pid)
+        end
+
+      {:error, reason} ->
+        Logger.error("HouseSigma: Failed to start PlaywrightRunner: #{inspect(reason)}")
+        {:error, reason}
     end
   end
 
@@ -232,6 +301,11 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
 
     mls_id = Map.get(raw, "mls")
 
+    sold_price =
+      if status == "sold",
+        do: parse_price(Map.get(raw, "sold_price") || Map.get(raw, "list_price")),
+        else: nil
+
     {:ok,
      %{
        address: address,
@@ -244,165 +318,151 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
        status: status,
        lat: lat,
        lng: lng,
-       mls_id: mls_id
+       mls_id: mls_id,
+       sold_price: sold_price
      }}
   end
 
-  # --- Private: headers ---
+  # --- Private: Login ---
 
-  defp base_headers do
-    [
-      {"user-agent", @user_agent},
-      {"origin", "https://housesigma.com"},
-      {"referer", "https://housesigma.com/"},
-      {"HS-Client-Type", "desktop_v7"},
-      {"HS-Client-Version", "7.21.152"}
-    ]
-  end
+  defp do_login(runner, pid, config, rate_limit_ms) do
+    email = Keyword.get(config, :email)
+    password = Keyword.get(config, :password)
 
-  defp auth_headers(access_token) do
-    [
-      {"authorization", "Bearer #{access_token}"},
-      {"Hs-Current-URL", "https://housesigma.com/ab/calgary-real-estate/map"},
-      {"HS-Client-Latitude", "51.0447"},
-      {"HS-Client-Longitude", "-114.0719"}
-      | base_headers()
-    ]
-  end
+    if valid_credential?(email) and valid_credential?(password) do
+      Logger.info("HouseSigma: Navigating to login page")
 
-  # --- Private: listing fetch helpers ---
+      case runner.navigate(pid, @login_url, timeout: 30_000) do
+        {:ok, _} ->
+          # Wait for the login form to load
+          runner.wait_for_selector(pid, "input[type=\"email\"], input[name=\"email\"]",
+            timeout: 15_000
+          )
 
-  defp fetch_listing_pins(session, req_options, rate_limit_ms) do
-    headers = session_headers(session)
-    search_body = build_search_params()
+          # Fill and submit the login form via JS
+          login_expression = "#{@login_js}(#{Jason.encode!(email)}, #{Jason.encode!(password)})"
 
-    req_opts =
-      Keyword.merge(
-        [
-          json: search_body,
-          headers: headers,
-          receive_timeout: 30_000
-        ],
-        req_options
-      )
+          case runner.evaluate(pid, login_expression) do
+            {:ok, %{"success" => true}} ->
+              # Wait for login to complete (page navigation or dashboard element)
+              Process.sleep(rate_limit_ms)
+              Logger.info("HouseSigma: Login form submitted successfully")
+              {:ok, :logged_in}
 
-    case Req.post(@listing_url, req_opts) do
-      {:ok, %Req.Response{status: 200, body: %{"status" => true, "data" => data}}}
-      when is_map(data) ->
-        clusters = Map.get(data, "list", [])
+            {:ok, %{"error" => error}} ->
+              Logger.error("HouseSigma: Login form error: #{error}")
+              {:error, {:login_form_error, error}}
 
-        # Build a map of id => {lat, lng} from cluster locations so stubs
-        # inherit approximate coordinates when the detail endpoint fails.
-        id_coords =
-          clusters
-          |> Enum.flat_map(fn cluster ->
-            location = Map.get(cluster, "location", %{})
-            lat = Map.get(location, "lat")
-            lng = Map.get(location, "lon")
+            {:error, reason} ->
+              Logger.error("HouseSigma: Login evaluation failed: #{inspect(reason)}")
+              {:error, {:login_eval_failed, reason}}
 
-            cluster
-            |> Map.get("ids", [])
-            |> Enum.map(fn id -> {id, {lat, lng}} end)
-          end)
-          |> Map.new()
-
-        all_ids = Map.keys(id_coords)
-        total_count = Enum.sum(Enum.map(clusters, & &1["count"]))
-
-        Logger.info(
-          "HouseSigma: Got #{length(clusters)} clusters with #{total_count} total listings, #{length(all_ids)} IDs"
-        )
-
-        if length(all_ids) > 0 do
-          # Fetch detailed listing data for each ID
-          fetch_listing_details(all_ids, id_coords, session, req_options, rate_limit_ms)
-        else
-          alert = Map.get(data, "alert_message", "")
-
-          if alert != "" do
-            Logger.warning("HouseSigma: #{alert}")
+            other ->
+              Logger.warning("HouseSigma: Unexpected login result: #{inspect(other)}")
+              {:error, :unexpected_login_result}
           end
 
-          {:ok, []}
-        end
-
-      {:ok, %Req.Response{status: 200, body: body}} ->
-        error = get_in(body, ["error"]) || %{}
-        code = Map.get(error, "code", 0)
-        msg = Map.get(error, "message", "unknown")
-        Logger.error("HouseSigma: Listing search error #{code}: #{msg}")
-        {:error, {:api_error, code, msg}}
-
-      {:ok, %Req.Response{status: status, body: body}} ->
-        Logger.error("HouseSigma: Unexpected status #{status}: #{inspect(body)}")
-        {:error, {:unexpected_status, status}}
-
-      {:error, reason} ->
-        Logger.error("HouseSigma: Request failed: #{inspect(reason)}")
-        {:error, {:request_failed, reason}}
+        {:error, reason} ->
+          Logger.error("HouseSigma: Failed to navigate to login page: #{inspect(reason)}")
+          {:error, {:navigation_failed, reason}}
+      end
+    else
+      Logger.warning("HouseSigma: No credentials configured, cannot log in")
+      {:error, :no_credentials}
     end
   end
 
-  defp fetch_listing_details(ids, id_coords, _session, _req_options, _rate_limit_ms) do
-    # The detail_v2 endpoint requires AES-CTR + RSA-OAEP encrypted requests.
-    # For now, return stubs with approximate coordinates from the cluster
-    # location. Each stub has enough data to place a marker on the map and
-    # link to the full listing on HouseSigma.
-    listings =
-      ids
-      |> Enum.map(fn id ->
-        {lat, lng} = Map.get(id_coords, id, {nil, nil})
+  defp valid_credential?(val), do: is_binary(val) and val != ""
 
-        %{
-          "id_listing" => id,
-          "_status" => "active",
-          "lat" => lat,
-          "lng" => lng
-        }
-      end)
+  # --- Private: Search results scraping ---
 
-    Logger.info("HouseSigma: Created #{length(listings)} listing stubs from map pins")
-    {:ok, listings}
+  defp scrape_search_results(runner, pid, search_url, rate_limit_ms) do
+    Logger.info("HouseSigma: Navigating to search page")
+
+    case runner.navigate(pid, search_url, timeout: 30_000) do
+      {:ok, _} ->
+        # Wait for results to load
+        wait_for_results(runner, pid)
+
+        # Extract listings from all pages
+        case extract_all_pages(runner, pid, rate_limit_ms, [], 1) do
+          {:ok, listings} ->
+            # Tag each listing with active status
+            Enum.map(listings, fn listing ->
+              Map.put_new(listing, "_status", "active")
+            end)
+
+          _ ->
+            []
+        end
+
+      {:error, reason} ->
+        Logger.error("HouseSigma: Failed to navigate to search page: #{inspect(reason)}")
+        []
+    end
   end
 
-  defp build_search_params do
-    params = %{
-      "community_id_list" => [],
-      "house_type" => ["all"],
-      "lat1" => @calgary_lat_max,
-      "lon1" => @calgary_lng_max,
-      "lat2" => @calgary_lat_min,
-      "lon2" => @calgary_lng_min,
-      "zoom" => 11,
-      "list_type" => [1],
-      "listing_days" => 0,
-      "sold_days" => 90,
-      "lang" => "en_US",
-      "province" => "AB"
-    }
+  defp wait_for_results(runner, pid) do
+    case runner.wait_for_selector(pid, @results_container_selector, timeout: 15_000) do
+      {:ok, _} ->
+        Logger.debug("HouseSigma: Results container found")
+        :ok
 
-    sign_request(params)
+      {:error, _} ->
+        Logger.debug("HouseSigma: Results container not found, continuing")
+        :ok
+    end
   end
 
-  defp sign_request(params) do
-    ts = DateTime.utc_now() |> DateTime.to_unix() |> to_string() |> String.slice(0, 10)
+  defp extract_all_pages(runner, pid, rate_limit_ms, acc, page_num) do
+    Logger.info("HouseSigma: Extracting listings from page #{page_num}")
 
-    signature =
-      params
-      |> Enum.filter(fn {_k, v} -> is_binary(v) or is_number(v) end)
-      |> Enum.sort_by(fn {k, _v} -> k end)
-      |> Enum.reverse()
-      |> Enum.map(fn {k, v} ->
-        "#{URI.encode_www_form(k)}=#{URI.encode_www_form(to_string(v))}"
-      end)
-      |> Enum.join("&")
-      |> String.downcase()
-      |> Kernel.<>(ts)
-      |> Kernel.<>(@api_salt)
-      |> then(&:crypto.hash(:md5, &1))
-      |> Base.encode16(case: :lower)
+    case runner.evaluate(pid, @extract_listings_js) do
+      {:ok, listings} when is_list(listings) and length(listings) > 0 ->
+        Logger.info("HouseSigma: Found #{length(listings)} listings on page #{page_num}")
+        all_listings = acc ++ listings
 
-    Map.merge(params, %{"signature" => signature, "ts" => ts})
+        # Check for next page
+        case runner.evaluate(pid, @check_next_page_js) do
+          {:ok, true} ->
+            # Click next page with rate limiting
+            Process.sleep(rate_limit_ms)
+
+            case runner.evaluate(pid, @click_next_page_js) do
+              {:ok, true} ->
+                Process.sleep(rate_limit_ms)
+                wait_for_results(runner, pid)
+                extract_all_pages(runner, pid, rate_limit_ms, all_listings, page_num + 1)
+
+              _ ->
+                Logger.info("HouseSigma: Could not click next page, stopping at page #{page_num}")
+
+                {:ok, all_listings}
+            end
+
+          _ ->
+            Logger.info("HouseSigma: No more pages, stopping at page #{page_num}")
+            {:ok, all_listings}
+        end
+
+      {:ok, listings} when is_list(listings) ->
+        Logger.info("HouseSigma: No listings found on page #{page_num}")
+        {:ok, acc}
+
+      {:ok, _} ->
+        Logger.warning(
+          "HouseSigma: Unexpected result from listing extraction on page #{page_num}"
+        )
+
+        {:ok, acc}
+
+      {:error, reason} ->
+        Logger.error(
+          "HouseSigma: Failed to extract listings on page #{page_num}: #{inspect(reason)}"
+        )
+
+        {:ok, acc}
+    end
   end
 
   # --- Private: parse_listing helpers ---

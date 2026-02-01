@@ -32,16 +32,14 @@
 - For HTTP testing with Req, use `Req.Test.stub/2` + `Req.Test.json/2` and pass `req_options: [plug: {Req.Test, ModuleName}]` through adapter opts
 - Pass `rate_limit_ms: 0` in tests to skip pagination delays
 - HouseSigma adapter config: `Application.get_env(:calgary_home_search, CalgaryHomeSearch.Scrapers.HouseSigma)` returns `[email: ..., password: ...]` — set via `HOUSE_SIGMA_EMAIL`/`HOUSE_SIGMA_PASSWORD` env vars in runtime.exs
-- HouseSigma login: `POST https://housesigma.com/bkv2/api/member/login` with JSON body `{"email", "password", "app_id": "web"}` — returns `{"data": {"token": "..."}, "err_code": 0}`
-- HouseSigma session: `login/1` returns `{:ok, %{token: ..., cookies: ...}}` — pass to `session_headers/1` to build auth headers for subsequent requests
-- Req 0.5+ headers are `%{lowercase_name => [values]}` maps — `extract_cookies` handles this via `Enum.filter` on enumerated entries
-- Scraper adapters that need auth should accept `config:` and `req_options:` keyword opts for testability (inject mock config/HTTP in tests)
-- HouseSigma listings endpoint: `POST https://housesigma.com/bkv2/api/soldlisting/list` — JSON body with `area` (lat/lng bounding box), `page_num`, `page_size`, `province_id`, `city_id`
-- HouseSigma listing response: `data.list` array + `data.total_count` — each listing has `address`, `city`, `province`, `sold_price`/`list_price`, `bedroom`, `bathroom`, `house_area`, `lat`, `lng`, `id_listing`, `mls`
+- HouseSigma Playwright scraper uses browser automation for login + search — navigates to login page, fills form via JS, submits, then navigates to search URL
+- HouseSigma login URL: `housesigma.com/web/en/user/login` — uses native input setter (`Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set`) to trigger React/Vue change detection
+- HouseSigma search URL: `housesigma.com/web/en/map?province=AB&city_id=267&house_type=D.,S.,R.&list_price_min=700000&list_price_max=850000` — house_type D.=Detached, S.=Semi-detached, R.=Row/Townhouse
+- HouseSigma `fetch_listings/1` login flow: navigate → wait_for_selector → evaluate(login JS) — 3 SequenceMock calls in tests
+- HouseSigma listing fields from JS extraction: `address`, `city`, `province`, `list_price`, `sold_price`, `bedroom`, `bathroom`, `house_area`, `lat`, `lng`, `id_listing`, `mls`
 - HouseSigma listing URL format: `https://housesigma.com/bkv2/landing/rootpage/listing?id_listing={id_listing}`
-- HouseSigma `fetch_listings/1` authenticates first via `login/1`, then paginates using `page_num`/`page_size` with `total_count` to compute total pages
-- For multi-step HTTP flows in tests (login → fetch pages), use `:counters.new(1, [:atomics])` to route requests by sequence number in `Req.Test.stub/2`
-- HouseSigma pagination triggers when `total_count > records_per_page (50)` — set `total_count` accordingly in test mocks
+- HouseSigma Playwright scraper paginates same as RealtorCa: evaluate(extract) → evaluate(check next) → evaluate(click next) with rate limiting
+- HouseSigma accepts `config:` keyword opt for testability (inject mock credentials in tests) — reads from `Application.get_env` by default
 - SyncGeoLayers worker uses `sync_all/1` with `req_options:` kwarg for testability — `perform/1` delegates to `sync_all/0`
 - Geo layer data: `geo_layers` table has unique index on `name` — worker uses `Repo.get_by(Layer, name: name)` for upsert logic (get-then-insert-or-update)
 - Calgary Open Data GeoJSON endpoints: Community Boundaries (`ab7m-fwn6`), Parks Pathways (`grtb-2v3j`), Parks and Bike Map (`pypc-8664`) — all at `data.calgary.ca/resource/{id}.geojson`
@@ -809,4 +807,35 @@
   - `parse_lot_size/1` detects "acre" in text and converts to sqft (× 43,560) — Realtor.ca lot sizes may be in either unit
   - The `price_history` field is returned in parsed output but silently ignored by `Listing.changeset/2` — it's available for the ScrapeListings worker (US-013) to use with `record_price_change`
   - US-011 will implement the HouseSigma Playwright scraper with login and search results
+---
+
+## 2026-02-01 - US-011 (playwright-listing-scrapers branch)
+- Rewrote HouseSigma module to use PlaywrightRunner instead of Req/curl for browser-based scraping
+- **Login flow:** navigates to `housesigma.com/web/en/user/login`, waits for email input, fills email/password via JavaScript using native input setter (for React/Vue change detection), clicks submit, waits for login completion
+- **Search flow:** navigates to Calgary map search with URL params for: price $700K-$850K, house types D./S./R. (detached, semi-detached, row/townhouse)
+- **Pagination:** extracts listings from DOM via JS `evaluate()`, checks for next-page button, clicks it with 3-second rate limiting between pages
+- **Credential handling:** reads from `Application.get_env(:calgary_home_search, CalgaryHomeSearch.Scrapers.HouseSigma)` — if no credentials or empty credentials, logs error and returns empty results (does not crash)
+- **Login failure handling:** if login page fails to load, login form elements not found, or JS evaluation fails — returns `{:ok, []}` gracefully
+- **Browser cleanup:** `runner.stop(pid)` called in `after` block to ensure cleanup even on errors
+- Removed all Req/curl HTTP code (API endpoints, access tokens, session headers, request signing) — replaced entirely by Playwright browser automation
+- `parse_listing/1` unchanged from previous implementation — still handles string-keyed maps with `list_price`, `sold_price`, `bedroom`, `bathroom`, `house_area`, `mls`, `id_listing`, `lat`, `lng`, `address`, `city`, `province` fields
+- `parse_listing/1` now includes `sold_price` field in output when `_status` is "sold"
+- Created HouseSigma-specific SequenceMock and FailRunner test helpers for multi-step flow testing
+- 26 tests covering all acceptance criteria:
+  - **parse_listing/1** (12 tests): field mapping, sold/active status, numeric values, price fallbacks, missing fields, empty data, URL building, address_full fallback, float prices
+  - **fetch_listings/1** (11 tests): successful login + single page, pagination, empty results, no credentials, empty credentials, login form failure, login navigation failure, runner start failure, search navigation failure, extraction error, status tagging
+  - **upsert logic** (3 tests): create, update on duplicate mls_id, cross-source merge
+- All 26 HouseSigma tests pass, all 117 scraper tests pass, typecheck passes with no warnings
+- Pre-existing 14 failures in neighbourhood/LiveView tests due to missing `geometry` column (PostGIS extension not available in test environment) — not related to this change
+- Files changed:
+  - `lib/calgary_home_search/scrapers/house_sigma.ex` — complete rewrite from Req/API to Playwright browser automation
+  - `test/calgary_home_search/scrapers/house_sigma_test.exs` — rewritten tests using SequenceMock/FailRunner
+- **Learnings for future iterations:**
+  - HouseSigma login requires native input value setter (`Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set`) to trigger React/Vue change detection — standard `el.value = ...` doesn't fire input events
+  - The login flow is: navigate → wait_for_selector (email input) → evaluate (fill + submit JS) → sleep (wait for redirect) — 3 SequenceMock calls
+  - The search flow is: navigate → wait_for_selector (results) → evaluate (extract listings) → evaluate (check next page) — mirrors RealtorCa pattern
+  - HouseSigma search URL uses query params: `province=AB&city_id=267&house_type=D.,S.,R.&list_price_min=700000&list_price_max=850000`
+  - `house_type=D.,S.,R.` filters to Detached, Semi-detached, Row/Townhouse — excludes condos (C.) and apartments (A.)
+  - When login fails (no credentials, form errors, navigation timeout), the scraper returns `{:ok, []}` instead of crashing — this matches the acceptance criteria "If login fails, logs error and returns empty results (does not crash)"
+  - US-012 will add sold listings search and detail page extraction to the HouseSigma scraper
 ---
