@@ -25,6 +25,7 @@ defmodule CalgaryHomeSearch.Listings do
   def list_listings(filters) when is_map(filters) do
     Listing
     |> apply_filters(filters)
+    |> apply_sort(filters)
     |> Repo.all()
   end
 
@@ -35,6 +36,7 @@ defmodule CalgaryHomeSearch.Listings do
     |> filter_by_price_max(filters)
     |> filter_by_bedrooms_min(filters)
     |> filter_by_neighbourhood(filters)
+    |> filter_by_address(filters)
   end
 
   defp filter_by_status(query, %{"status" => status}) when status != "" do
@@ -77,6 +79,27 @@ defmodule CalgaryHomeSearch.Listings do
   end
 
   defp filter_by_neighbourhood(query, _), do: query
+
+  defp filter_by_address(query, %{"address" => address}) when address != "" do
+    pattern = "%" <> address <> "%"
+    from l in query, where: ilike(l.address, ^pattern)
+  end
+
+  defp filter_by_address(query, _), do: query
+
+  defp apply_sort(query, %{"sort" => "price_asc"}) do
+    from l in query, order_by: [asc_nulls_last: l.price]
+  end
+
+  defp apply_sort(query, %{"sort" => "price_desc"}) do
+    from l in query, order_by: [desc_nulls_last: l.price]
+  end
+
+  defp apply_sort(query, %{"sort" => "newest"}) do
+    from l in query, order_by: [desc: l.inserted_at]
+  end
+
+  defp apply_sort(query, _), do: query
 
   @doc """
   Gets a single listing.
