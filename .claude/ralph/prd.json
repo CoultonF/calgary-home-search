@@ -48,7 +48,7 @@
         "Typecheck passes"
       ],
       "priority": 3,
-      "passes": false,
+      "passes": true,
       "notes": "price_type values: 'list' or 'sold'. Schema should go in lib/calgary_home_search/listings/price_history.ex. Follow existing patterns: binary_id PKs, UTC timestamps."
     },
     {
@@ -65,7 +65,7 @@
         "Tests pass"
       ],
       "priority": 4,
-      "passes": false,
+      "passes": true,
       "notes": "Query most recent PriceHistory by listing_id + price_type ordered by recorded_at desc, limit 1. Compare price. Insert if different or no previous entry exists."
     },
     {

@@ -569,3 +569,46 @@
   - Cross-source merge test verifies that listing_source itself gets replaced — this is important for the merge priority logic in US-013
   - US-003 will create the price_histories table and schema for tracking price changes over time
 ---
+
+## 2026-02-01 - US-003 (playwright-listing-scrapers branch)
+- Created price_histories table via migration with all required columns
+- Columns: id (binary_id PK), listing_id (references listings, on_delete: delete_all, NOT NULL), price (integer, NOT NULL), price_type (string, NOT NULL), recorded_at (utc_datetime, NOT NULL)
+- Created composite index on [listing_id, price_type, recorded_at] for efficient queries
+- Created PriceHistory schema at lib/calgary_home_search/listings/price_history.ex with belongs_to :listing association
+- Changeset validates required fields and price_type inclusion in ~w(list sold)
+- Updated Listing schema with has_many :price_histories association
+- Migration ran successfully, all 113 tests pass, typecheck passes
+- Files changed:
+  - `lib/calgary_home_search/listings/listing.ex` — added has_many :price_histories
+  - `lib/calgary_home_search/listings/price_history.ex` — new PriceHistory schema
+  - `priv/repo/migrations/20260201192434_create_price_histories.exs` — new migration
+- **Learnings for future iterations:**
+  - PriceHistory schema follows same patterns as other schemas: binary_id PK, @foreign_key_type :binary_id, changeset with cast/validate_required
+  - price_type is validated as "list" or "sold" — US-004 will use these values when recording price changes
+  - The composite index on [listing_id, price_type, recorded_at] supports the query pattern in US-004: finding the most recent entry by listing_id + price_type ordered by recorded_at
+  - on_delete: :delete_all ensures price history records are cleaned up when a listing is deleted
+---
+
+## 2026-02-01 - US-004 (playwright-listing-scrapers branch)
+- Implemented `Listings.record_price_change/3` that accepts listing_id, price, and price_type
+- Queries most recent PriceHistory entry by listing_id + price_type ordered by recorded_at desc, limit 1
+- Inserts new PriceHistory entry only if price differs from most recent or no previous entry exists
+- Returns `{:ok, %PriceHistory{}}` on insert or `{:ok, :no_change}` when price is unchanged
+- Added PriceHistory alias to Listings context module
+- Wrote 6 tests covering all acceptance criteria:
+  - New price inserts (no previous entry)
+  - Changed price inserts
+  - Same price returns :no_change
+  - Different price_types tracked independently (same price, different type → inserts)
+  - Same price_type skips even with other price_type entries present
+  - Compares against most recent entry only (not older ones)
+- All 119 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search/listings.ex` — added `record_price_change/3` and PriceHistory alias
+  - `test/calgary_home_search/listings/price_history_test.exs` — new test suite
+- **Learnings for future iterations:**
+  - `record_price_change/3` uses a select query (only fetches price column) for efficiency rather than loading the full PriceHistory struct
+  - `DateTime.utc_now() |> DateTime.truncate(:second)` matches the `utc_datetime` column precision
+  - Tests need `Process.sleep(1_100)` between inserts that must have different `recorded_at` values due to second-level precision
+  - The function is ready to be called from ScrapeListings worker (US-013) after each listing upsert
+---

@@ -7,6 +7,7 @@ defmodule CalgaryHomeSearch.Listings do
   alias CalgaryHomeSearch.Repo
 
   alias CalgaryHomeSearch.Listings.Listing
+  alias CalgaryHomeSearch.Listings.PriceHistory
 
   @doc """
   Returns the list of listings, optionally filtered by the given params.
@@ -259,5 +260,44 @@ defmodule CalgaryHomeSearch.Listings do
     Listing
     |> where([l], l.neighbourhood_id == ^neighbourhood_id)
     |> Repo.aggregate(:count)
+  end
+
+  @doc """
+  Records a price history entry only if the price has changed.
+
+  Looks up the most recent PriceHistory entry for the given listing_id and
+  price_type. If no previous entry exists or the price differs, inserts a new
+  entry. Otherwise returns `{:ok, :no_change}`.
+
+  ## Examples
+
+      iex> record_price_change(listing_id, 500_000, "list")
+      {:ok, %PriceHistory{}}
+
+      iex> record_price_change(listing_id, 500_000, "list")
+      {:ok, :no_change}
+
+  """
+  def record_price_change(listing_id, price, price_type) do
+    last_price =
+      PriceHistory
+      |> where([ph], ph.listing_id == ^listing_id and ph.price_type == ^price_type)
+      |> order_by([ph], desc: ph.recorded_at)
+      |> limit(1)
+      |> select([ph], ph.price)
+      |> Repo.one()
+
+    if last_price == price do
+      {:ok, :no_change}
+    else
+      %PriceHistory{}
+      |> PriceHistory.changeset(%{
+        listing_id: listing_id,
+        price: price,
+        price_type: price_type,
+        recorded_at: DateTime.utc_now() |> DateTime.truncate(:second)
+      })
+      |> Repo.insert()
+    end
   end
 end
