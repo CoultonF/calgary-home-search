@@ -31,6 +31,7 @@ defmodule CalgaryHomeSearch.Listings.Listing do
     field :original_list_price, :integer
 
     belongs_to :neighbourhood, CalgaryHomeSearch.Neighbourhoods.Neighbourhood
+    has_many :price_histories, CalgaryHomeSearch.Listings.PriceHistory
 
     timestamps(type: :utc_datetime)
   end
