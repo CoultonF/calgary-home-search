@@ -119,6 +119,40 @@ defmodule CalgaryHomeSearchWeb.MapLive do
           </div>
         </div>
 
+        <%!-- Layer legend --%>
+        <div
+          id="map-legend"
+          class="absolute bottom-4 right-4 bg-white/95 backdrop-blur-sm rounded-lg shadow-lg p-3 z-10"
+        >
+          <h4 class="font-semibold text-xs mb-2 text-gray-700 uppercase tracking-wide">Legend</h4>
+          <div class="space-y-1.5">
+            <div class="flex items-center gap-2">
+              <span
+                class="inline-block w-4 h-3 rounded-sm border border-[#0088aa]/40 flex-shrink-0"
+                style="background-color: #0088aa; opacity: 0.35;"
+              >
+              </span>
+              <span class="text-xs text-gray-600">Community Boundaries</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span
+                class="inline-block w-4 h-0.5 rounded flex-shrink-0"
+                style="background-color: #e67e22;"
+              >
+              </span>
+              <span class="text-xs text-gray-600">Parks Pathways</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span
+                class="inline-block w-4 h-3 rounded-sm border border-[#27ae60]/40 flex-shrink-0"
+                style="background-color: #27ae60; opacity: 0.35;"
+              >
+              </span>
+              <span class="text-xs text-gray-600">Parks and Bike Map</span>
+            </div>
+          </div>
+        </div>
+
         <%!-- Listing detail panel --%>
         <div
           :if={@selected_listing}
