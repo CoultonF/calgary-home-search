@@ -29,13 +29,17 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
   def fetch_listings(opts \\ []) do
     Logger.info("RealtorCa: Starting fetch_listings with opts: #{inspect(opts)}")
     records_per_page = Keyword.get(opts, :records_per_page, @records_per_page)
+    req_options = Keyword.get(opts, :req_options, default_req_options())
+    rate_limit_ms = Keyword.get(opts, :rate_limit_ms, @rate_limit_ms)
 
-    case fetch_page(1, records_per_page) do
+    case fetch_page(1, records_per_page, req_options) do
       {:ok, %{"Results" => results, "Paging" => paging}} ->
         total_pages = Map.get(paging, "TotalPages", 1)
         Logger.info("RealtorCa: Page 1/#{total_pages} fetched, #{length(results)} results")
 
-        remaining_results = fetch_remaining_pages(2, total_pages, records_per_page)
+        remaining_results =
+          fetch_remaining_pages(2, total_pages, records_per_page, req_options, rate_limit_ms)
+
         {:ok, results ++ remaining_results}
 
       {:ok, %{"Results" => results}} ->
@@ -45,6 +49,10 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
         Logger.error("RealtorCa: Failed to fetch page 1: #{inspect(reason)}")
         error
     end
+  end
+
+  defp default_req_options do
+    Application.get_env(:calgary_home_search, __MODULE__, [])
   end
 
   @impl true
@@ -160,17 +168,28 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
   defp parse_sqft(value) when is_integer(value), do: value
   defp parse_sqft(_), do: nil
 
-  defp fetch_remaining_pages(start_page, total_pages, records_per_page)
+  defp fetch_remaining_pages(
+         start_page,
+         total_pages,
+         _records_per_page,
+         _req_options,
+         _rate_limit_ms
+       )
        when start_page > total_pages do
-    _ = records_per_page
     []
   end
 
-  defp fetch_remaining_pages(start_page, total_pages, records_per_page) do
+  defp fetch_remaining_pages(
+         start_page,
+         total_pages,
+         records_per_page,
+         req_options,
+         rate_limit_ms
+       ) do
     Enum.reduce(start_page..total_pages, [], fn page, acc ->
-      Process.sleep(@rate_limit_ms)
+      Process.sleep(rate_limit_ms)
 
-      case fetch_page(page, records_per_page) do
+      case fetch_page(page, records_per_page, req_options) do
         {:ok, %{"Results" => results}} ->
           Logger.info(
             "RealtorCa: Page #{page}/#{total_pages} fetched, #{length(results)} results"
@@ -185,14 +204,20 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
     end)
   end
 
-  defp fetch_page(page, records_per_page) do
+  defp fetch_page(page, records_per_page, req_options) do
     params = build_params(page, records_per_page)
 
-    case Req.post(@api_url,
-           form: params,
-           headers: [{"user-agent", @user_agent}],
-           receive_timeout: 30_000
-         ) do
+    req_opts =
+      Keyword.merge(
+        [
+          form: params,
+          headers: [{"user-agent", @user_agent}],
+          receive_timeout: 30_000
+        ],
+        req_options
+      )
+
+    case Req.post(@api_url, req_opts) do
       {:ok, %Req.Response{status: 200, body: body}} when is_map(body) ->
         {:ok, body}
 

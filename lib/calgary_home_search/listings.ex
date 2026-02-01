@@ -72,7 +72,7 @@ defmodule CalgaryHomeSearch.Listings do
     |> Listing.changeset(attrs)
     |> Repo.insert(
       on_conflict: {:replace, [:price, :status, :updated_at]},
-      conflict_target: :listing_url
+      conflict_target: {:unsafe_fragment, ~s<(listing_url) WHERE listing_url IS NOT NULL>}
     )
   end
 
