@@ -41,6 +41,11 @@
 - `utc_datetime` has second-level precision — use `Process.sleep(1_100)` between inserts when testing sort-by-newest
 - The `.table` component accepts plain lists (not just LiveStreams) — use `row_id` fn for unique IDs and `:let={item}` directly (no tuple destructuring needed)
 - `Repo.aggregate(:avg, :field)` returns `Decimal` or `nil` — use `round/1` to convert to integer
+- GeoJSON community boundary features have a `name` property — match to neighbourhoods via `Neighbourhoods.get_neighbourhood_by_name/1` (case-insensitive LOWER() lookup)
+- MapHook `boundary_clicked` event: register click handlers on polygon fill layers inside `update_layers` handler, use `e.originalEvent.stopPropagation()` to prevent generic map click
+- MapLive neighbourhood detail panel: `selected_neighbourhood` assign is a plain map with `:neighbourhood`, `:listing_count`, `:avg_price` keys — cleared when listing is selected and vice versa
+- Routes with literal path segments (e.g., `/compare`) must come BEFORE wildcard routes (e.g., `/:id`) in the router
+- `Neighbourhoods.get_neighbourhoods_by_ids/1` fetches multiple neighbourhoods by ID list — use for batch loading
 
 ## 2026-01-31 - US-001
 - Implemented `RealtorCa.fetch_listings/1` with full pagination and rate limiting
@@ -385,5 +390,68 @@
   - The `.table` component works with plain lists (not just streams) — pass `row_id` function for unique row IDs and use `:let={item}` directly (no tuple destructuring)
   - `~p"/listings?neighbourhood_id=#{id}"` correctly generates the URL that ListingLive.Index's `handle_params/3` reads to apply the neighbourhood filter
   - The neighbourhood's `avg_price` schema field is a static/manually-set value — the computed average from active listings provides more accurate live data
+  - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
+---
+
+## 2026-01-31 - US-018
+- Added neighbourhood detail panel that appears when clicking a community boundary polygon on the map
+- **MapHook JS changes:**
+  - Track boundary fill layer IDs in `this.boundaryFillLayers` array
+  - Added click handler on Community Boundaries fill layers that extracts `properties.name` from GeoJSON feature and pushes `boundary_clicked` event to LiveView
+  - Added mouseenter/mouseleave cursor change for boundary polygons (pointer on hover)
+  - `e.originalEvent.stopPropagation()` prevents the generic `map_click` event from also firing
+- **Neighbourhoods context:**
+  - Added `get_neighbourhood_by_name/1` — case-insensitive lookup using `LOWER()` fragment to match GeoJSON community names to neighbourhood records
+- **Listings context:**
+  - Added `listing_count_for_neighbourhood/1` — simple `Repo.aggregate(:count)` for listing count
+- **MapLive changes:**
+  - Added `selected_neighbourhood` assign (map with `:neighbourhood`, `:listing_count`, `:avg_price` keys)
+  - Added `boundary_clicked` event handler that looks up neighbourhood by name, fetches listing count and avg price
+  - Clicking a boundary clears `selected_listing` and vice versa (panels don't overlap)
+  - `close_detail` clears both `selected_listing` and `selected_neighbourhood`
+  - Neighbourhood panel shows: name, 3 score cards (walkability, transit, schools) with color coding, listing count, avg price, and link to full neighbourhood show page
+  - Panel positioned at bottom-left with backdrop blur styling consistent with other map panels
+- All 110 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `assets/js/hooks/map_hook.js` — polygon click handler for Community Boundaries
+  - `lib/calgary_home_search/neighbourhoods.ex` — added `get_neighbourhood_by_name/1`
+  - `lib/calgary_home_search/listings.ex` — added `listing_count_for_neighbourhood/1`
+  - `lib/calgary_home_search_web/live/map_live.ex` — boundary_clicked handler, neighbourhood detail panel, score_text_color helper
+- **Learnings for future iterations:**
+  - GeoJSON community boundary features have a `name` property (lowercase key) containing the community name — use this for matching to neighbourhood records
+  - MapLibre layer click handlers target specific layer IDs (e.g., `layer-{uuid}-fill`) — register them inside the `update_layers` handler when layers are first added
+  - `e.originalEvent.stopPropagation()` in a MapLibre layer click handler prevents the generic map click from firing
+  - Case-insensitive DB lookups: use `fragment("LOWER(?)", n.name) == ^String.downcase(name)` — avoids needing a separate DB index for case-insensitive matching
+  - The `selected_neighbourhood` assign stores a plain map (not a struct) with nested neighbourhood struct — keeps the panel data self-contained
+  - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
+---
+
+## 2026-01-31 - US-019
+- Added Compare Neighbourhoods side-by-side view as a new LiveView at `/neighbourhoods/compare`
+- **Compare LiveView features:**
+  - Dropdown selector to add neighbourhoods (max 4), with badge chips showing selected items and ✕ remove buttons
+  - Side-by-side comparison table showing: name (linked to show page), walkability_score, transit_score, school_rating, avg active price, listing count
+  - Score values are color-coded (green/yellow/red) using the same threshold system as the show page
+  - Avg price and listing count are computed live from the listings table (not static schema values)
+  - URL persistence via `ids` query param — compare views are shareable via URL
+  - Minimum 2 neighbourhoods required to show the table
+- **Neighbourhoods context:**
+  - Added `get_neighbourhoods_by_ids/1` — fetches multiple neighbourhoods by ID list, ordered by name
+- **Router:**
+  - Added `/neighbourhoods/compare` route BEFORE `/:id` to avoid matching "compare" as an ID
+- **Index page:**
+  - Added "Compare" button with `hero-scale` icon in the header actions
+- All 110 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search_web/live/neighbourhood_live/compare.ex` — new Compare LiveView
+  - `lib/calgary_home_search/neighbourhoods.ex` — added `get_neighbourhoods_by_ids/1`
+  - `lib/calgary_home_search_web/router.ex` — added compare route
+  - `lib/calgary_home_search_web/live/neighbourhood_live/index.ex` — added Compare button
+- **Learnings for future iterations:**
+  - Routes with literal path segments (e.g., `/compare`) must come BEFORE wildcard routes (e.g., `/:id`) in the router to avoid being matched as an ID
+  - `push_patch/2` with URL params enables shareable comparison views — `handle_params` reads `ids` param and loads the comparison data
+  - `Neighbourhoods.get_neighbourhoods_by_ids/1` uses `where: n.id in ^ids` for efficient batch loading
+  - The compare table reuses `format_price/1` and `score_text_color/2` helpers (duplicated from show page) — could extract to a shared module if more views need them
+  - `phx-change` on a standalone `<select>` with its own event name (`add_neighbourhood`) keeps it independent from the parent form
   - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
 ---

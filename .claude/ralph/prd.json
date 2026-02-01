@@ -276,7 +276,7 @@
         "Verify in browser using dev-browser skill"
       ],
       "priority": 18,
-      "passes": false,
+      "passes": true,
       "notes": "Requires JS hook to handle polygon click events and push to LiveView. Match community boundary name to neighbourhood name."
     },
     {
@@ -291,7 +291,7 @@
         "Verify in browser using dev-browser skill"
       ],
       "priority": 19,
-      "passes": false,
+      "passes": true,
       "notes": "New LiveView or component within NeighbourhoodLive."
     },
     {
