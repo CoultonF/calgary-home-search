@@ -31,6 +31,11 @@
 - Layer colors defined in `layer_color/1` in MapLive: Community Boundaries (`#0088aa`), Parks Pathways (`#e67e22`), Parks and Bike Map (`#27ae60`)
 - MapHook renders polygons as fill (0.15 opacity) + stroke layers, lines as line layers — layer IDs follow `layer-{uuid}-fill`, `layer-{uuid}-stroke`, `layer-{uuid}-line` pattern
 - Map panel layout positions: layer controls (top-right), listing detail (bottom-left), legend (bottom-right) — keep new panels from overlapping these
+- ListingLive.Index uses `handle_params/3` + `push_patch/2` for URL param persistence — filters go through URL params so page loads with filters pre-applied
+- `@filter_keys` module attribute centralizes the list of filter key names — use it for default_filters, normalize_filters, params_to_filters
+- `filters_to_query_params/1` strips empty-string values before building URL params to keep URLs clean
+- MapHook can be embedded in any LiveView page — just add `phx-hook="MapHook"` div and handle `map_ready`/`map_click`/`listing_clicked` events
+- Push `update_listings` event both in `handle_params` (for patch navigation) and in `map_ready` (for initial map load) to ensure markers always show
 
 ## 2026-01-31 - US-001
 - Implemented `RealtorCa.fetch_listings/1` with full pagination and rate limiting
@@ -230,6 +235,8 @@
 - Neighbourhood options are loaded once in mount and sorted by name — `Enum.map(&{&1.name, &1.id})`
 - Listing status enum values are exposed via `Listing.statuses/0` — use for select options
 - Filter query building uses private `filter_by_*` functions with pattern matching on non-empty string values + `Integer.parse` for numeric filters
+- Address text search uses ILIKE with `%` wildcards: `filter_by_address` wraps the search term in `%..%` and uses `ilike(l.address, ^pattern)`
+- Sort options use `apply_sort/2` with pattern matching on `"sort"` key: `"price_asc"`, `"price_desc"`, `"newest"` — uses `asc_nulls_last`/`desc_nulls_last` for price to handle nil prices gracefully
   - Legend swatches should visually match how layers render on the map (fill+border for polygons, line for lines) rather than just using solid color blocks
   - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
 ---
@@ -252,5 +259,62 @@
   - `Integer.parse/1` returns `{integer, remainder}` on success or `:error` — good for safe string-to-int conversion in filter params
   - Neighbourhood options should be loaded once in mount (not on every filter change) for performance
   - US-012 will add address search (ILIKE) and sort options to the existing filter infrastructure
+  - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
+---
+
+## 2026-01-31 - US-012
+- Added address text search via ILIKE to `list_listings/1` — `filter_by_address/2` wraps search term in `%..%` wildcards
+- Added sort options to `list_listings/1` — `apply_sort/2` supports `price_asc`, `price_desc`, `newest` via pattern matching on `"sort"` key
+- Sort uses `asc_nulls_last`/`desc_nulls_last` for price columns to handle nil prices gracefully
+- `newest` sort orders by `inserted_at` descending
+- No sort specified = default DB ordering (no ORDER BY clause added)
+- All 83 existing tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search/listings.ex` — added `filter_by_address/2`, `apply_sort/2`, wired into query pipeline
+- **Learnings for future iterations:**
+  - ILIKE in Ecto: `from l in query, where: ilike(l.address, ^pattern)` — pattern must include `%` wildcards
+  - Use `asc_nulls_last`/`desc_nulls_last` for optional numeric fields to avoid nil values appearing first/last unexpectedly
+  - The `apply_sort/2` pipeline step runs after `apply_filters/2` — sort is applied to the already-filtered query
+  - US-013 will add the search bar and sort controls to the LiveView UI, connecting to these new query capabilities
+---
+
+## 2026-01-31 - US-013
+- Added search bar input for address text search with 300ms debounce to ListingLive.Index
+- Added sort controls with options: Price (low to high), Price (high to low), Newest first
+- Added `address` and `sort` keys to `default_filters/0` and `normalize_filters/1`
+- Search bar and sort are positioned at the top of the filter grid for visibility
+- Search uses existing `filter_by_address/2` (ILIKE) from Listings context (US-012)
+- Sort uses existing `apply_sort/2` from Listings context (US-012)
+- All filters (address, sort, status, price, bedrooms, neighbourhood) work together via the same `phx-change="filter"` event
+- All 83 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search_web/live/listing_live/index.ex` — added search bar, sort select, and filter state keys
+- **Learnings for future iterations:**
+  - The Listings context already had `filter_by_address/2` and `apply_sort/2` from US-012 — UI story just needed to wire up controls and add keys to the filter state map
+  - `phx-debounce="300"` on the text input prevents excessive server round-trips during typing
+  - Search and sort are included in the same filter form so they participate in the same `phx-change="filter"` event pipeline as all other filters
+  - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
+---
+
+## 2026-01-31 - US-014
+- Wired filtered listings to map view and persisted all filter values as URL query params
+- Added `handle_params/3` to ListingLive.Index — reads URL query params and applies them as filters on page load
+- Changed `handle_event("filter")` to use `push_patch/2` instead of directly updating state — this triggers `handle_params` which updates filters, streams, and map markers in one place
+- Added `params_to_filters/1` to convert URL params back to filter map, ignoring empty/nil values
+- Added `filters_to_query_params/1` to strip empty-string values before building URL query string
+- Added MapHook map div (`id="listings-map"`) to the listings page template, 400px tall with rounded border
+- Added `push_listing_markers/2` helper to push `update_listings` event with listing data (id, address, price, status, lat, lng)
+- Map markers pushed in both `handle_params` (filter changes via push_patch) and `map_ready` (initial map load)
+- Added `map_ready`, `listing_clicked`, `map_click` event handlers for MapHook compatibility
+- Centralized filter key list with `@filter_keys` module attribute — used by `default_filters`, `normalize_filters`, `params_to_filters`
+- All 83 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search_web/live/listing_live/index.ex` — handle_params, push_patch URL persistence, embedded map, marker pushing
+- **Learnings for future iterations:**
+  - LiveView `push_patch/2` triggers `handle_params/3` — centralize all filter application there instead of duplicating in mount and handle_event
+  - URL params arrive as string-keyed maps in `handle_params` — same format as our filter maps, so `params_to_filters` just needs to filter out empty values
+  - MapHook's `map_ready` event fires when the JS map finishes loading — must push markers there since `handle_params` may fire before the map is ready
+  - `push_event` in `handle_params` ensures markers update on every URL change (including browser back/forward)
+  - Module attribute `@filter_keys ~w(...)` is cleaner than repeating filter keys in multiple functions
   - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
 ---
