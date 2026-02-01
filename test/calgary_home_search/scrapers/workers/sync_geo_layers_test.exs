@@ -2,6 +2,7 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayersTest do
   use CalgaryHomeSearch.DataCase
 
   alias CalgaryHomeSearch.Geo.Layer
+  alias CalgaryHomeSearch.Neighbourhoods.Neighbourhood
   alias CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayers
 
   @community_boundaries_geojson %{
@@ -231,6 +232,166 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayersTest do
 
       layers = Repo.all(Layer)
       assert length(layers) == 3
+    end
+  end
+
+  describe "neighbourhood geometry sync" do
+    test "creates neighbourhood with geometry from Community Boundaries features" do
+      stub_all_layers_success()
+
+      :ok = SyncGeoLayers.sync_all(req_options: req_options())
+
+      neighbourhood = Repo.get_by!(Neighbourhood, name: "Beltline")
+      assert %Geo.MultiPolygon{} = neighbourhood.geometry
+      assert neighbourhood.geometry.srid == 4326
+    end
+
+    test "updates existing neighbourhood geometry (matched case-insensitively)" do
+      # Pre-create a neighbourhood with different casing
+      Repo.insert!(%Neighbourhood{name: "BELTLINE"})
+
+      stub_all_layers_success()
+      :ok = SyncGeoLayers.sync_all(req_options: req_options())
+
+      neighbourhoods = Repo.all(Neighbourhood)
+      # Should not have created a duplicate — the existing one should be updated
+      assert length(neighbourhoods) == 1
+      neighbourhood = hd(neighbourhoods)
+      assert %Geo.MultiPolygon{} = neighbourhood.geometry
+    end
+
+    test "creates new neighbourhood records for unknown community names" do
+      stub_all_layers_success()
+
+      # No neighbourhoods exist before sync
+      assert Repo.all(Neighbourhood) == []
+
+      :ok = SyncGeoLayers.sync_all(req_options: req_options())
+
+      neighbourhoods = Repo.all(Neighbourhood)
+      assert length(neighbourhoods) == 1
+      assert hd(neighbourhoods).name == "Beltline"
+    end
+
+    test "wraps Polygon geometry as MultiPolygon" do
+      # Use a Polygon geometry instead of MultiPolygon
+      polygon_geojson = %{
+        "type" => "FeatureCollection",
+        "features" => [
+          %{
+            "type" => "Feature",
+            "geometry" => %{
+              "type" => "Polygon",
+              "coordinates" => [
+                [[-114.1, 51.05], [-114.09, 51.05], [-114.09, 51.06], [-114.1, 51.05]]
+              ]
+            },
+            "properties" => %{"name" => "Kensington", "class" => "RES"}
+          }
+        ]
+      }
+
+      Req.Test.stub(SyncGeoLayers, fn conn ->
+        cond do
+          String.contains?(conn.request_path, "surr-xmvs") ->
+            Req.Test.json(conn, polygon_geojson)
+
+          String.contains?(conn.request_path, "qndb-27qm") ->
+            Req.Test.json(conn, @parks_pathways_geojson)
+
+          String.contains?(conn.request_path, "tfmd-grpe") ->
+            Req.Test.json(conn, @parks_trails_geojson)
+        end
+      end)
+
+      :ok = SyncGeoLayers.sync_all(req_options: req_options())
+
+      neighbourhood = Repo.get_by!(Neighbourhood, name: "Kensington")
+      assert %Geo.MultiPolygon{} = neighbourhood.geometry
+      assert neighbourhood.geometry.srid == 4326
+    end
+
+    test "handles multiple features in Community Boundaries" do
+      multi_feature_geojson = %{
+        "type" => "FeatureCollection",
+        "features" => [
+          %{
+            "type" => "Feature",
+            "geometry" => %{
+              "type" => "MultiPolygon",
+              "coordinates" => [
+                [[[-114.1, 51.05], [-114.09, 51.05], [-114.09, 51.06], [-114.1, 51.05]]]
+              ]
+            },
+            "properties" => %{"name" => "Beltline", "class" => "RES"}
+          },
+          %{
+            "type" => "Feature",
+            "geometry" => %{
+              "type" => "Polygon",
+              "coordinates" => [
+                [[-114.2, 51.1], [-114.19, 51.1], [-114.19, 51.11], [-114.2, 51.1]]
+              ]
+            },
+            "properties" => %{"name" => "Kensington", "class" => "RES"}
+          }
+        ]
+      }
+
+      Req.Test.stub(SyncGeoLayers, fn conn ->
+        cond do
+          String.contains?(conn.request_path, "surr-xmvs") ->
+            Req.Test.json(conn, multi_feature_geojson)
+
+          String.contains?(conn.request_path, "qndb-27qm") ->
+            Req.Test.json(conn, @parks_pathways_geojson)
+
+          String.contains?(conn.request_path, "tfmd-grpe") ->
+            Req.Test.json(conn, @parks_trails_geojson)
+        end
+      end)
+
+      :ok = SyncGeoLayers.sync_all(req_options: req_options())
+
+      neighbourhoods = Repo.all(Neighbourhood) |> Enum.sort_by(& &1.name)
+      assert length(neighbourhoods) == 2
+      assert Enum.map(neighbourhoods, & &1.name) == ["Beltline", "Kensington"]
+      assert Enum.all?(neighbourhoods, &match?(%Geo.MultiPolygon{}, &1.geometry))
+    end
+
+    test "skips features without a name property" do
+      nameless_geojson = %{
+        "type" => "FeatureCollection",
+        "features" => [
+          %{
+            "type" => "Feature",
+            "geometry" => %{
+              "type" => "Polygon",
+              "coordinates" => [
+                [[-114.1, 51.05], [-114.09, 51.05], [-114.09, 51.06], [-114.1, 51.05]]
+              ]
+            },
+            "properties" => %{"class" => "IND"}
+          }
+        ]
+      }
+
+      Req.Test.stub(SyncGeoLayers, fn conn ->
+        cond do
+          String.contains?(conn.request_path, "surr-xmvs") ->
+            Req.Test.json(conn, nameless_geojson)
+
+          String.contains?(conn.request_path, "qndb-27qm") ->
+            Req.Test.json(conn, @parks_pathways_geojson)
+
+          String.contains?(conn.request_path, "tfmd-grpe") ->
+            Req.Test.json(conn, @parks_trails_geojson)
+        end
+      end)
+
+      :ok = SyncGeoLayers.sync_all(req_options: req_options())
+
+      assert Repo.all(Neighbourhood) == []
     end
   end
 end

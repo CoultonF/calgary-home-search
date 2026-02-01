@@ -8,6 +8,8 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayers do
   use Oban.Worker, queue: :geo_sync, max_attempts: 3
 
   alias CalgaryHomeSearch.Geo.Layer
+  alias CalgaryHomeSearch.Neighbourhoods
+  alias CalgaryHomeSearch.Neighbourhoods.Neighbourhood
   alias CalgaryHomeSearch.Repo
 
   require Logger
@@ -41,6 +43,7 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayers do
   def sync_all(opts \\ []) do
     req_options = Keyword.get(opts, :req_options, [])
     Enum.each(@layers, &sync_layer(&1, req_options))
+    sync_neighbourhood_geometries()
     cleanup_stale_layers()
     :ok
   end
@@ -92,6 +95,67 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayers do
 
       {:error, reason} ->
         Logger.error("Failed to fetch #{name}: #{inspect(reason)}")
+    end
+  end
+
+  defp sync_neighbourhood_geometries do
+    case Repo.get_by(Layer, name: "Community Boundaries") do
+      nil ->
+        Logger.warning(
+          "Community Boundaries layer not found — skipping neighbourhood geometry sync"
+        )
+
+      %Layer{geojson: geojson} ->
+        features = Map.get(geojson, "features", [])
+        count = Enum.count(features, &sync_neighbourhood_geometry/1)
+        Logger.info("Updated #{count} neighbourhood geometries from Community Boundaries")
+    end
+  end
+
+  defp sync_neighbourhood_geometry(%{
+         "properties" => %{"name" => name},
+         "geometry" => geojson_geometry
+       })
+       when is_binary(name) and name != "" do
+    case decode_as_multi_polygon(geojson_geometry) do
+      {:ok, geometry} ->
+        neighbourhood =
+          Neighbourhoods.get_neighbourhood_by_name(name) ||
+            %Neighbourhood{}
+
+        changeset =
+          Neighbourhood.changeset(neighbourhood, %{name: name, geometry: geometry})
+
+        case Repo.insert_or_update(changeset) do
+          {:ok, _} ->
+            true
+
+          {:error, changeset} ->
+            Logger.warning("Failed to upsert neighbourhood #{name}: #{inspect(changeset.errors)}")
+            false
+        end
+
+      {:error, reason} ->
+        Logger.warning("Failed to decode geometry for neighbourhood #{name}: #{inspect(reason)}")
+        false
+    end
+  end
+
+  defp sync_neighbourhood_geometry(_feature), do: false
+
+  defp decode_as_multi_polygon(geojson_geometry) do
+    case Geo.JSON.decode(geojson_geometry) do
+      {:ok, %Geo.Polygon{coordinates: coords, srid: srid}} ->
+        {:ok, %Geo.MultiPolygon{coordinates: [coords], srid: srid || 4326}}
+
+      {:ok, %Geo.MultiPolygon{} = multi} ->
+        {:ok, %Geo.MultiPolygon{multi | srid: multi.srid || 4326}}
+
+      {:ok, other} ->
+        {:error, "Unexpected geometry type: #{inspect(other.__struct__)}"}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 end

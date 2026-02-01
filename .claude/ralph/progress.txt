@@ -81,6 +81,8 @@
 - Health endpoint (`/health`): uses `Ecto.Adapters.SQL.query(Repo, "SELECT 1")` for lightweight DB connectivity check — returns 200 or 503
 - Dockerfile CMD: `["sh", "-c", "bin/migrate && bin/server"]` — migrations run before server; `&&` ensures server won't start if migrations fail
 - docker-compose.yml: `env_file` with `required: false` allows optional `.env` file; env vars with `${VAR:-default}` syntax for fallbacks
+- `Geo.JSON.decode/1` parses GeoJSON maps into Geo structs (`%Geo.Polygon{}`, `%Geo.MultiPolygon{}`) with SRID 4326 — wrap Polygon as MultiPolygon via `%Geo.MultiPolygon{coordinates: [polygon.coordinates], srid: 4326}`
+- SyncGeoLayers worker populates neighbourhood geometries after syncing Community Boundaries layer — uses `get_neighbourhood_by_name/1` for case-insensitive matching, creates new records for unknown names
 
 ## 2026-01-31 - US-001
 - Implemented `RealtorCa.fetch_listings/1` with full pagination and rate limiting
@@ -915,4 +917,40 @@
   - Mock scraper modules using `Process.put/2` for test data injection work well for ScrapeListings tests — each test can set its own mock data without module-level state
   - The `FailingScraper` module implementing the `Scraper` behaviour with a hardcoded error return is useful for testing partial failure scenarios
   - US-014 will enable PostGIS and add geometry column to neighbourhoods
+---
+
+## 2026-02-01 - US-014
+- Enabled PostGIS extension and added geometry(MultiPolygon, 4326) column to neighbourhoods table
+- Created migration with GiST spatial index on geometry column
+- Added `geo_postgis ~> 3.6` dependency to mix.exs
+- Created `CalgaryHomeSearch.PostGISTypes` module for custom Postgrex type definitions
+- Configured Repo to use custom PostGIS types in config.exs
+- Updated Neighbourhood schema with `field :geometry, Geo.PostGIS.Geometry`
+- Changed Docker postgres images to `postgis/postgis:16-3.5` (both docker-compose and devcontainer)
+- Also committed previously-unstaged improvements: Playwright anti-detection in scraper.js, Mock string-key matching and function responses, flake.nix Playwright system deps
+- Files changed: `lib/calgary_home_search/postgrex_types.ex` (new), `priv/repo/migrations/20260201230257_enable_postgis_and_add_geometry_to_neighbourhoods.exs` (new), `lib/calgary_home_search/neighbourhoods/neighbourhood.ex`, `mix.exs`, `mix.lock`, `config/config.exs`, `.devcontainer/docker-compose.yml`, `docker-compose.yml`, `flake.nix`, `lib/calgary_home_search/scrapers/playwright_runner/mock.ex`, `scripts/playwright/scraper.js`, `test/calgary_home_search/scrapers/playwright_runner/mock_test.exs`
+- **Learnings for future iterations:**
+  - `Geo.PostGIS.Geometry` type requires `PostGISTypes` module defined via `Postgrex.Types.define/3` and configured in Repo config: `config :calgary_home_search, CalgaryHomeSearch.Repo, types: CalgaryHomeSearch.PostGISTypes`
+  - PostGIS geometry columns must use raw SQL `execute()` in migrations (not `add :geometry, ...`) because Ecto doesn't natively support PostGIS geometry type syntax
+  - Docker Postgres image must be `postgis/postgis` (not plain `postgres`) for PostGIS extension availability
+  - `Geo.PostGIS.Geometry` fields don't need to be in the changeset `cast/3` list — they're typically set via `Ecto.Changeset.put_change/3` or direct struct manipulation
+  - All US-014 acceptance criteria were already implemented by a previous iteration — only needed verification and commit
+---
+
+## 2026-02-01 - US-015
+- Updated SyncGeoLayers worker to populate neighbourhood geometries from Community Boundaries GeoJSON features
+- After syncing layers, worker iterates Community Boundaries features and upserts neighbourhood records with geometry
+- GeoJSON Polygon geometries are wrapped in MultiPolygon for consistent storage (column type is geometry(MultiPolygon, 4326))
+- Existing neighbourhoods matched by name (case-insensitive via `get_neighbourhood_by_name/1`) get geometry updated
+- New neighbourhood records created for community names not yet in the DB
+- Features without a `name` property are skipped
+- Worker logs count of neighbourhoods updated
+- Added `:geometry` to Neighbourhood changeset cast fields to allow Ecto changeset-based geometry updates
+- Files changed: `lib/calgary_home_search/scrapers/workers/sync_geo_layers.ex`, `lib/calgary_home_search/neighbourhoods/neighbourhood.ex`, `test/calgary_home_search/scrapers/workers/sync_geo_layers_test.exs`
+- **Learnings for future iterations:**
+  - `Geo.JSON.decode/1` parses GeoJSON geometry maps into Geo structs (e.g., `%Geo.Polygon{}`, `%Geo.MultiPolygon{}`) with SRID 4326
+  - To wrap Polygon as MultiPolygon: `%Geo.MultiPolygon{coordinates: [polygon.coordinates], srid: 4326}`
+  - `Geo.PostGIS.Geometry` fields CAN be included in changeset `cast/3` — the previous iteration's note about needing `put_change/3` was incorrect; casting works fine for Geo types
+  - `Repo.insert_or_update/1` works well for neighbourhood upserts when using `get_or_new` pattern (fetch existing or create new struct)
+  - `Enum.count/2` with a predicate conveniently counts successful operations and executes the side-effecting function
 ---

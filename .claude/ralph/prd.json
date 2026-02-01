@@ -255,7 +255,7 @@
         "Typecheck passes"
       ],
       "priority": 14,
-      "passes": false,
+      "passes": true,
       "notes": "Add geo_postgis and geo to mix.exs deps. PostGIS should already be available in the Docker postgres image (postgis/postgis). The geometry column stores Calgary community boundary polygons as MultiPolygon with SRID 4326 (WGS84). Neighbourhood schema is in lib/calgary_home_search/neighbourhoods/neighbourhood.ex."
     },
     {
@@ -273,7 +273,7 @@
         "Tests pass"
       ],
       "priority": 15,
-      "passes": false,
+      "passes": true,
       "notes": "SyncGeoLayers worker is at lib/calgary_home_search/scrapers/workers/sync_geo_layers.ex. Community Boundaries GeoJSON features have properties.name for the community name. Geometry comes as GeoJSON Polygon — convert to Geo.MultiPolygon struct using Geo.JSON.decode. Use Neighbourhoods.get_neighbourhood_by_name/1 (already exists with case-insensitive LOWER lookup) for matching."
     },
     {

@@ -29,7 +29,8 @@ defmodule CalgaryHomeSearch.Neighbourhoods.Neighbourhood do
       :transit_score,
       :school_rating,
       :avg_price,
-      :notes
+      :notes,
+      :geometry
     ])
     |> validate_required([:name])
     |> unique_constraint(:name)
