@@ -1,4 +1,8 @@
 ## Codebase Patterns
+- ScrapeListings worker at `lib/calgary_home_search/scrapers/workers/scrape_listings.ex` — merges listings by MLS ID before upserting, records price changes for list and sold prices, handles partial scraper failures
+- ScrapeListings merge priority: 1) Realtor.ca for address/lat/lng, 2) highest price, 3) HouseSigma for sold_price/sold_date, 4) non-nil values fill gaps
+- `ScrapeListings.run_scrapers/2` accepts a list of scraper modules for testability — `perform/1` delegates with hardcoded `@scrapers` list
+- `Map.put_new/3` does NOT override existing keys with nil values — use `case Map.get(acc, key) do nil -> Map.put(...) end` pattern for nil-aware merging
 - Use `Req` for all HTTP requests (never httpoison, tesla, or httpc)
 - Run `mix precommit` for quality checks (compile warnings-as-errors + format + test)
 - Playwright scraper script is at `scripts/playwright/scraper.js` — JSON-over-stdio protocol, one JSON command per stdin line, one JSON response per stdout line
@@ -880,4 +884,35 @@
   - `parse_coordinate/1` handles integer → float conversion (e.g., `51` → `51.0`) that `parse_float/1` doesn't handle for integer inputs
   - `parse_lot_size/1` detects "acre" in text and converts to sqft (× 43,560) — same pattern as RealtorCa
   - US-013 will implement cross-scraper merge logic in the ScrapeListings worker
+---
+
+## 2026-02-01 - US-013 (playwright-listing-scrapers branch)
+- Rewrote ScrapeListings worker to merge listings from both scrapers by MLS ID before upserting
+- **Merge logic:** `merge_by_mls_id/1` groups parsed listings by mls_id, then merges each group using priority rules:
+  1. Realtor.ca preferred for address, lat, lng (official MLS source)
+  2. Highest price wins (most recent/accurate)
+  3. HouseSigma preferred for sold_price, sold_date (often has more history)
+  4. Non-nil values from either source fill in nil fields
+- **Upsert + price tracking:** `upsert_and_record_prices/1` calls `Listings.upsert_listing/1` then `Listings.record_price_change/3` for both list price and sold price (if present)
+- **Insert vs update detection:** Pre-fetches existing MLS IDs with a single query before upserting, uses MapSet membership to classify inserts vs updates
+- **Partial failure:** Each scraper runs independently; if one fails, the other's results are still merged and saved
+- **Logging summary:** Logs per-source counts, merged MLS ID count, new inserts, updates, and failures
+- **Listings not delisted:** Listings not found in current scrape retain their existing status
+- `price_history` key stripped from params before upsert (not a schema field, silently ignored)
+- `run_scrapers/2` public function accepts list of scrapers for testability (bypasses hardcoded `@scrapers`)
+- `perform/1` delegates to `run_scrapers(@scrapers)` for production Oban job execution
+- 22 tests covering all acceptance criteria:
+  - **merge_by_mls_id** (9 tests): single source passthrough, no mls_id passthrough, same mls_id merge, realtor address/lat/lng preferred, highest price wins, house_sigma sold data preferred, non-nil fill, mixed merge/unique, nil address fallback
+  - **upsert_and_record_prices** (6 tests): new insert, update existing, list price recording, sold price recording, unchanged price skipped, price_history stripping
+  - **run_scrapers integration** (7 tests): both scrapers succeed, one scraper fails, both fail, merge before upsert, price recording after merge, existing listings not delisted, empty results
+- All 225 tests pass, typecheck passes with no warnings, mix precommit passes
+- Files changed:
+  - `lib/calgary_home_search/scrapers/workers/scrape_listings.ex` — complete rewrite with merge logic, price tracking, partial failure handling
+  - `test/calgary_home_search/scrapers/workers/scrape_listings_test.exs` — new comprehensive test suite
+- **Learnings for future iterations:**
+  - `Map.put_new/3` does NOT override existing keys with nil values — when merging maps where keys may have nil values, use `case Map.get(acc, key) do nil -> Map.put(acc, key, value); _ -> acc end` pattern instead
+  - Pre-fetching existing MLS IDs with a single DB query is more reliable than comparing `inserted_at == updated_at` for detecting inserts vs updates during upsert operations
+  - Mock scraper modules using `Process.put/2` for test data injection work well for ScrapeListings tests — each test can set its own mock data without module-level state
+  - The `FailingScraper` module implementing the `Scraper` behaviour with a hardcoded error return is useful for testing partial failure scenarios
+  - US-014 will enable PostGIS and add geometry column to neighbourhoods
 ---

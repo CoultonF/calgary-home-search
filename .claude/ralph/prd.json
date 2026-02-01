@@ -238,7 +238,7 @@
         "Tests pass"
       ],
       "priority": 13,
-      "passes": false,
+      "passes": true,
       "notes": "Merge priority: 1) Realtor.ca for address/lat/lng (official MLS source), 2) most recent price, 3) HouseSigma for sold data (often has more history), 4) non-nil values for everything else. The ScrapeListings worker is at lib/calgary_home_search/scrapers/workers/scrape_listings.ex."
     },
     {
