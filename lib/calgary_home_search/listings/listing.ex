@@ -19,6 +19,16 @@ defmodule CalgaryHomeSearch.Listings.Listing do
     field :notes, :string
     field :lat, :float
     field :lng, :float
+    field :mls_id, :string
+    field :property_type, :string
+    field :year_built, :integer
+    field :lot_size_sqft, :integer
+    field :parking_spaces, :integer
+    field :property_tax, :integer
+    field :days_on_market, :integer
+    field :sold_price, :integer
+    field :sold_date, :date
+    field :original_list_price, :integer
 
     belongs_to :neighbourhood, CalgaryHomeSearch.Neighbourhoods.Neighbourhood
 
@@ -42,7 +52,17 @@ defmodule CalgaryHomeSearch.Listings.Listing do
       :notes,
       :lat,
       :lng,
-      :neighbourhood_id
+      :neighbourhood_id,
+      :mls_id,
+      :property_type,
+      :year_built,
+      :lot_size_sqft,
+      :parking_spaces,
+      :property_tax,
+      :days_on_market,
+      :sold_price,
+      :sold_date,
+      :original_list_price
     ])
     |> validate_required([:address, :status])
     |> validate_inclusion(:status, @statuses)
