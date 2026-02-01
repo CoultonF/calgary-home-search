@@ -83,6 +83,9 @@
 - docker-compose.yml: `env_file` with `required: false` allows optional `.env` file; env vars with `${VAR:-default}` syntax for fallbacks
 - `Geo.JSON.decode/1` parses GeoJSON maps into Geo structs (`%Geo.Polygon{}`, `%Geo.MultiPolygon{}`) with SRID 4326 — wrap Polygon as MultiPolygon via `%Geo.MultiPolygon{coordinates: [polygon.coordinates], srid: 4326}`
 - SyncGeoLayers worker populates neighbourhood geometries after syncing Community Boundaries layer — uses `get_neighbourhood_by_name/1` for case-insensitive matching, creates new records for unknown names
+- PostGIS spatial queries: `ST_Contains(geometry, ST_SetSRID(ST_MakePoint(lng, lat), 4326))` — note lng before lat (X, Y order)
+- `Listings.assign_neighbourhood/1` assigns a single listing; `Listings.assign_all_neighbourhoods/0` batch-assigns all unassigned listings with lat/lng via raw SQL UPDATE...FROM...JOIN
+- Batch spatial UPDATE uses raw `Repo.query!/2` since Ecto doesn't support UPDATE...FROM syntax natively
 
 ## 2026-01-31 - US-001
 - Implemented `RealtorCa.fetch_listings/1` with full pagination and rate limiting
@@ -953,4 +956,25 @@
   - `Geo.PostGIS.Geometry` fields CAN be included in changeset `cast/3` — the previous iteration's note about needing `put_change/3` was incorrect; casting works fine for Geo types
   - `Repo.insert_or_update/1` works well for neighbourhood upserts when using `get_or_new` pattern (fetch existing or create new struct)
   - `Enum.count/2` with a predicate conveniently counts successful operations and executes the side-effecting function
+---
+
+## 2026-02-01 - US-016 (playwright-listing-scrapers branch)
+- Implemented `Listings.assign_neighbourhood/1` — takes a listing struct with lat/lng, runs PostGIS ST_Contains query against neighbourhood geometries, updates neighbourhood_id if a match is found
+- Implemented `Listings.assign_all_neighbourhoods/0` — batch-assigns all listings with lat/lng but no neighbourhood_id using a single raw SQL UPDATE with subquery joining listings to neighbourhoods via ST_Contains
+- `assign_neighbourhood/1` returns `{:ok, updated_listing}` on match, `{:ok, :no_match}` when outside all boundaries, `{:ok, :skipped}` when listing has nil lat/lng
+- `assign_all_neighbourhoods/0` returns `{:ok, count}` with the number of listings updated
+- Batch query uses `WHERE l.neighbourhood_id IS NULL` to skip already-assigned listings (won't reassign)
+- 8 tests covering all acceptance criteria:
+  - **assign_neighbourhood/1** (3 tests): point inside polygon assigns correctly, point outside returns :no_match, nil lat/lng returns :skipped
+  - **assign_all_neighbourhoods/0** (3 tests): batch assigns inside-polygon listing, skips outside/no-coords listings, doesn't reassign already-assigned listings, returns 0 when nothing to assign
+- All 237 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search/listings.ex` — added `assign_neighbourhood/1` and `assign_all_neighbourhoods/0`
+  - `test/calgary_home_search/listings_test.exs` — added 8 tests for neighbourhood assignment
+- **Learnings for future iterations:**
+  - PostGIS `ST_Contains(geometry, ST_SetSRID(ST_MakePoint(lng, lat), 4326))` — note lng comes BEFORE lat in MakePoint (X, Y order)
+  - For `assign_neighbourhood/1`, use Ecto fragment with `ST_Contains` in a WHERE clause and select only the neighbourhood ID — more efficient than loading full neighbourhood structs
+  - The batch `assign_all_neighbourhoods/0` uses raw SQL via `Repo.query!/2` because Ecto doesn't support UPDATE...FROM...JOIN syntax natively — returns `%Postgrex.Result{num_rows: N}`
+  - Test polygons use `%Geo.MultiPolygon{}` with SRID 4326 to match the column type — coordinates are `[lng, lat]` pairs forming a closed ring
+  - US-017 will wire neighbourhood assignment into ScrapeListings worker and update the cron schedule
 ---

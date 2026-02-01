@@ -290,7 +290,7 @@
         "Tests pass"
       ],
       "priority": 16,
-      "passes": false,
+      "passes": true,
       "notes": "Use Ecto fragment with ST_Contains(n.geometry, ST_SetSRID(ST_MakePoint(lng, lat), 4326)) for the spatial query. The batch version can use UPDATE listings SET neighbourhood_id = subquery. This runs after listing upserts in the ScrapeListings worker."
     },
     {
