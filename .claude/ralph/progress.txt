@@ -50,6 +50,9 @@
 - Docker build: must run `mix compile` BEFORE `mix assets.deploy` — Phoenix LiveView colocated hooks (`phoenix-colocated/app_name`) are generated during compilation and esbuild needs them
 - Docker build: `tailwind` and `esbuild` deps have `runtime: Mix.env() == :dev` — must run `mix tailwind.install --if-missing` and `mix esbuild.install --if-missing` in the builder stage
 - `force_ssl` exclude option must be INSIDE the `force_ssl` keyword list, not a separate endpoint config key
+- Health endpoint (`/health`): uses `Ecto.Adapters.SQL.query(Repo, "SELECT 1")` for lightweight DB connectivity check — returns 200 or 503
+- Dockerfile CMD: `["sh", "-c", "bin/migrate && bin/server"]` — migrations run before server; `&&` ensures server won't start if migrations fail
+- docker-compose.yml: `env_file` with `required: false` allows optional `.env` file; env vars with `${VAR:-default}` syntax for fallbacks
 
 ## 2026-01-31 - US-001
 - Implemented `RealtorCa.fetch_listings/1` with full pagination and rate limiting
@@ -482,4 +485,26 @@
   - The `tailwind` and `esbuild` Mix deps have `runtime: Mix.env() == :dev` — they compile in all envs but binaries must be explicitly installed via `mix tailwind.install`/`mix esbuild.install` in production builds
   - `force_ssl` in Phoenix endpoint config: the `exclude` option must be INSIDE the `force_ssl` keyword list, not at the same level as a separate endpoint config key
   - `.dockerignore` significantly speeds up build context transfer by excluding `.git`, build artifacts, and dev/test files
+---
+
+## 2026-01-31 - US-021
+- Configured production environment and verified docker compose stack
+- **Dockerfile**: Changed CMD from `["bin/server"]` to `["sh", "-c", "bin/migrate && bin/server"]` — migrations now run automatically before server startup
+- **docker-compose.yml**: Added `env_file` block for `.env` file support (with `required: false`), added `HOUSE_SIGMA_EMAIL`/`HOUSE_SIGMA_PASSWORD` env var passthrough
+- **.env.example**: Added `PORT` (default: 4000) and `POOL_SIZE` (default: 10) env vars alongside existing SECRET_KEY_BASE, DATABASE_URL, PHX_HOST
+- **HealthController**: Enhanced from simple `{status: "ok"}` to checking DB connectivity via `Ecto.Adapters.SQL.query(Repo, "SELECT 1")` — returns 200 when DB is up, 503 with `{status: "error", message: "database unavailable"}` when down
+- Docker HEALTHCHECK in Dockerfile curls `/health` — now properly validates both app AND database health
+- PostgreSQL data persists via named `pgdata` volume on db service
+- All 110 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `Dockerfile` — CMD now runs `bin/migrate && bin/server`
+  - `docker-compose.yml` — added env_file and HOUSE_SIGMA env vars
+  - `.env.example` — added PORT and POOL_SIZE
+  - `lib/calgary_home_search_web/controllers/health_controller.ex` — enhanced with DB connectivity check
+- **Learnings for future iterations:**
+  - The health endpoint should always check downstream dependencies (at minimum the database) — a simple `{status: ok}` only proves the HTTP server is running, not that the app is functional
+  - `Ecto.Adapters.SQL.query(Repo, "SELECT 1")` is the lightest-weight DB health check — no schema or migration dependency
+  - Dockerfile CMD with `["sh", "-c", "bin/migrate && bin/server"]` ensures migrations run before server — the `&&` ensures server won't start if migrations fail
+  - `env_file` with `required: false` in docker-compose.yml allows the `.env` file to be optional — useful for CI/CD where env vars are set directly
+  - The committed Dockerfile from US-020 had `CMD ["bin/server"]` without migrations — the working tree had the correct `bin/migrate && bin/server` but it wasn't committed as part of that story
 ---

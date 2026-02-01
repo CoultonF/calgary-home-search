@@ -321,7 +321,7 @@
         "Typecheck passes"
       ],
       "priority": 21,
-      "passes": false,
+      "passes": true,
       "notes": "Generate SECRET_KEY_BASE with mix phx.gen.secret. Ensure docker-compose.yml has postgres volume and proper env var passthrough."
     },
     {
