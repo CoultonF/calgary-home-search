@@ -196,9 +196,13 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigma do
 
   def session_headers(_), do: base_headers()
 
+  @default_runner CalgaryHomeSearch.Scrapers.PlaywrightRunner
+
   @impl true
   def fetch_listings(opts \\ []) do
     Logger.info("HouseSigma: Starting fetch_listings")
+    # :runner option for future Playwright-based scraping (US-011+)
+    _runner = Keyword.get(opts, :runner, @default_runner)
     req_options = Keyword.get(opts, :req_options, [])
     rate_limit_ms = Keyword.get(opts, :rate_limit_ms, @rate_limit_ms)
 

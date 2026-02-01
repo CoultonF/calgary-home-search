@@ -25,9 +25,13 @@ defmodule CalgaryHomeSearch.Scrapers.RealtorCa do
 
   @user_agent "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
+  @default_runner CalgaryHomeSearch.Scrapers.PlaywrightRunner
+
   @impl true
   def fetch_listings(opts \\ []) do
     Logger.info("RealtorCa: Starting fetch_listings with opts: #{inspect(opts)}")
+    # :runner option for future Playwright-based scraping (US-008+)
+    _runner = Keyword.get(opts, :runner, @default_runner)
     records_per_page = Keyword.get(opts, :records_per_page, @records_per_page)
     req_options = Keyword.get(opts, :req_options, default_req_options())
     rate_limit_ms = Keyword.get(opts, :rate_limit_ms, @rate_limit_ms)
