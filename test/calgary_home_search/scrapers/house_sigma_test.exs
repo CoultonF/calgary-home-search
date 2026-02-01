@@ -46,6 +46,23 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
     "lng" => "-114.0500"
   }
 
+  @sample_detail %{
+    "house_area" => "1850 sqft",
+    "lot_size_text" => "5000 sqft",
+    "year_built_text" => "2005",
+    "property_tax_text" => "$3,200",
+    "parking_text" => "2",
+    "days_on_market_text" => "15",
+    "property_type" => "Detached",
+    "original_list_price_text" => "$699,000",
+    "lat" => "51.0454",
+    "lng" => "-114.0626",
+    "price_history" => [
+      %{"date" => "2025-06-01", "price" => "$699,000"},
+      %{"date" => "2025-07-15", "price" => "$680,000"}
+    ]
+  }
+
   @valid_config [email: "test@example.com", password: "secret123"]
 
   # -------------------------------------------------------------------
@@ -183,107 +200,261 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
       assert {:ok, params} = HouseSigma.parse_listing(raw)
       assert params.price == 650_001
     end
+
+    # --- Detail page fields ---
+
+    test "parses detail page fields: lot_size, year_built, property_tax, parking, days_on_market" do
+      raw = Map.merge(@sample_listing, @sample_detail)
+      assert {:ok, params} = HouseSigma.parse_listing(raw)
+
+      assert params.lot_size_sqft == 5000
+      assert params.year_built == 2005
+      assert params.property_tax == 3200
+      assert params.parking_spaces == 2
+      assert params.days_on_market == 15
+      assert params.property_type == "Detached"
+      assert params.original_list_price == 699_000
+    end
+
+    test "parses lot size in acres" do
+      raw = Map.merge(@sample_listing, %{"lot_size_text" => "0.25 acres"})
+      assert {:ok, params} = HouseSigma.parse_listing(raw)
+      assert params.lot_size_sqft == 10_890
+    end
+
+    test "parses sold_date in ISO format" do
+      raw = Map.merge(@sample_listing, %{"_status" => "sold", "sold_date_text" => "2025-11-15"})
+      assert {:ok, params} = HouseSigma.parse_listing(raw)
+      assert params.sold_date == ~D[2025-11-15]
+    end
+
+    test "parses sold_date in MM/DD/YYYY format" do
+      raw = Map.merge(@sample_listing, %{"_status" => "sold", "sold_date_text" => "11/15/2025"})
+      assert {:ok, params} = HouseSigma.parse_listing(raw)
+      assert params.sold_date == ~D[2025-11-15]
+    end
+
+    test "parses sold_date in text format" do
+      raw =
+        Map.merge(@sample_listing, %{"_status" => "sold", "sold_date_text" => "Nov 15, 2025"})
+
+      assert {:ok, params} = HouseSigma.parse_listing(raw)
+      assert params.sold_date == ~D[2025-11-15]
+    end
+
+    test "preserves price_history from detail page" do
+      raw =
+        Map.merge(@sample_listing, %{
+          "price_history" => [
+            %{"date" => "2025-06-01", "price" => "$699,000"},
+            %{"date" => "2025-07-15", "price" => "$680,000"}
+          ]
+        })
+
+      assert {:ok, params} = HouseSigma.parse_listing(raw)
+      assert length(params.price_history) == 2
+      assert Enum.at(params.price_history, 0)["date"] == "2025-06-01"
+    end
+
+    test "prefers detail page sold_price_text over card price for sold listings" do
+      raw =
+        @sample_listing
+        |> Map.put("_status", "sold")
+        |> Map.put("sold_price", "$650,000")
+        |> Map.put("sold_price_text", "$660,000")
+
+      assert {:ok, params} = HouseSigma.parse_listing(raw)
+      # price comes from sold_price (card), sold_price from sold_price_text (detail)
+      assert params.price == 650_000
+      assert params.sold_price == 660_000
+    end
+
+    test "detail fields default to nil when not present" do
+      assert {:ok, params} = HouseSigma.parse_listing(@sample_listing)
+
+      assert params.lot_size_sqft == nil
+      assert params.year_built == nil
+      assert params.property_tax == nil
+      assert params.parking_spaces == nil
+      assert params.days_on_market == nil
+      assert params.original_list_price == nil
+      assert params.sold_date == nil
+      assert params.price_history == []
+    end
+
+    test "handles integer lat/lng from detail page" do
+      raw = Map.merge(@sample_listing, %{"lat" => 51, "lng" => -114})
+      assert {:ok, params} = HouseSigma.parse_listing(raw)
+      assert params.lat == 51.0
+      assert params.lng == -114.0
+    end
   end
 
   # -------------------------------------------------------------------
-  # fetch_listings/1 with SequenceMock
+  # fetch_listings/1 — two-pass search with SequenceMock
   # -------------------------------------------------------------------
 
   describe "fetch_listings/1" do
-    test "successful login and single page of results" do
-      sequence = [
+    # Helper: login sequence (3 calls)
+    defp login_sequence do
+      [
         # Login: navigate to login page
         {:ok, "ok"},
         # Login: wait for email input
         {:ok, "ok"},
         # Login: evaluate login JS
-        {:ok, %{"success" => true}},
-        # Search: navigate to search page
+        {:ok, %{"success" => true}}
+      ]
+    end
+
+    # Helper: single-page search sequence with results
+    # 4 calls: navigate, wait, extract, check_next
+    defp search_sequence(listings) when length(listings) > 0 do
+      [
         {:ok, "ok"},
-        # Search: wait for results container
         {:ok, "ok"},
-        # Search: extract listings from page 1
-        {:ok, [@sample_listing, @sample_listing_2]},
-        # Search: check for next page
+        {:ok, listings},
         {:ok, false}
       ]
+    end
+
+    # Helper: empty search sequence
+    # 3 calls: navigate, wait, extract (empty list → no check_next)
+    defp search_sequence([]) do
+      [
+        {:ok, "ok"},
+        {:ok, "ok"},
+        {:ok, []}
+      ]
+    end
+
+    test "runs two search passes (active + sold) and combines results" do
+      # Active search pass
+      # Sold search pass
+      sequence =
+        login_sequence() ++
+          search_sequence([@sample_listing]) ++
+          search_sequence([@sample_listing_2])
 
       assert {:ok, results} =
                HouseSigma.fetch_listings(
                  runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
                  runner_opts: [sequence: sequence],
                  config: @valid_config,
-                 rate_limit_ms: 0
+                 rate_limit_ms: 0,
+                 fetch_details: false
                )
 
       assert length(results) == 2
-      assert Enum.at(results, 0)["mls"] == "A2099001"
-      assert Enum.at(results, 0)["_status"] == "active"
-      assert Enum.at(results, 1)["mls"] == "A2099002"
-      assert Enum.at(results, 1)["_status"] == "active"
+
+      # First result is from active pass
+      active = Enum.at(results, 0)
+      assert active["mls"] == "A2099001"
+      assert active["_status"] == "active"
+
+      # Second result is from sold pass
+      sold = Enum.at(results, 1)
+      assert sold["mls"] == "A2099002"
+      assert sold["_status"] == "sold"
     end
 
-    test "paginates through multiple pages" do
-      sequence = [
-        # Login: navigate, wait, evaluate
+    test "sold listings have status set to sold" do
+      # Active search pass (empty)
+      # Sold search pass
+      sequence =
+        login_sequence() ++
+          search_sequence([]) ++
+          search_sequence([@sample_listing |> Map.put("sold_price", "$650,000")])
+
+      assert {:ok, results} =
+               HouseSigma.fetch_listings(
+                 runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
+                 runner_opts: [sequence: sequence],
+                 config: @valid_config,
+                 rate_limit_ms: 0,
+                 fetch_details: false
+               )
+
+      assert length(results) == 1
+      raw = Enum.at(results, 0)
+      assert raw["_status"] == "sold"
+
+      {:ok, parsed} = HouseSigma.parse_listing(raw)
+      assert parsed.status == "sold"
+      assert parsed.sold_price == 650_000
+    end
+
+    test "paginates through multiple pages in both passes" do
+      active_paginated = [
+        # Active: navigate, wait
         {:ok, "ok"},
         {:ok, "ok"},
-        {:ok, %{"success" => true}},
-        # Search: navigate
-        {:ok, "ok"},
-        # Search: wait for results
-        {:ok, "ok"},
-        # Page 1: extract listings
+        # Active page 1: extract, check next (true), click next
         {:ok, [@sample_listing]},
-        # Page 1: check next page -> true
         {:ok, true},
-        # Page 1: click next page -> true
         {:ok, true},
-        # Page 2: wait for results
+        # Active page 2: wait, extract, check next (false)
         {:ok, "ok"},
-        # Page 2: extract listings
-        {:ok, [@sample_listing_2, @sample_listing_3]},
-        # Page 2: check next page -> false
+        {:ok, [@sample_listing_2]},
         {:ok, false}
       ]
 
+      sold_single_page = search_sequence([@sample_listing_3])
+
+      sequence = login_sequence() ++ active_paginated ++ sold_single_page
+
       assert {:ok, results} =
                HouseSigma.fetch_listings(
                  runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
                  runner_opts: [sequence: sequence],
                  config: @valid_config,
-                 rate_limit_ms: 0
+                 rate_limit_ms: 0,
+                 fetch_details: false
                )
 
       assert length(results) == 3
-      assert Enum.at(results, 0)["mls"] == "A2099001"
-      assert Enum.at(results, 1)["mls"] == "A2099002"
-      assert Enum.at(results, 2)["mls"] == "A2099003"
+      assert Enum.at(results, 0)["_status"] == "active"
+      assert Enum.at(results, 1)["_status"] == "active"
+      assert Enum.at(results, 2)["_status"] == "sold"
     end
 
-    test "returns empty results when no listings found" do
-      sequence = [
-        # Login: navigate, wait, evaluate
-        {:ok, "ok"},
-        {:ok, "ok"},
-        {:ok, %{"success" => true}},
-        # Search: navigate
-        {:ok, "ok"},
-        # Search: wait for results
-        {:ok, "ok"},
-        # Page 1: no listings
-        {:ok, []}
-      ]
+    test "returns empty results when no listings found in either pass" do
+      sequence =
+        login_sequence() ++
+          search_sequence([]) ++
+          search_sequence([])
 
       assert {:ok, results} =
                HouseSigma.fetch_listings(
                  runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
                  runner_opts: [sequence: sequence],
                  config: @valid_config,
-                 rate_limit_ms: 0
+                 rate_limit_ms: 0,
+                 fetch_details: false
                )
 
       assert results == []
+    end
+
+    test "handles partial failure: active fails, sold succeeds" do
+      # Active search: navigate fails
+      # Sold search: succeeds
+      sequence =
+        login_sequence() ++
+          [{:error, "Navigation timeout"}] ++
+          search_sequence([@sample_listing])
+
+      assert {:ok, results} =
+               HouseSigma.fetch_listings(
+                 runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
+                 runner_opts: [sequence: sequence],
+                 config: @valid_config,
+                 rate_limit_ms: 0,
+                 fetch_details: false
+               )
+
+      assert length(results) == 1
+      assert Enum.at(results, 0)["_status"] == "sold"
     end
 
     test "returns empty results when login fails (no credentials)" do
@@ -292,7 +463,8 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
                  runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
                  runner_opts: [sequence: []],
                  config: [email: nil, password: nil],
-                 rate_limit_ms: 0
+                 rate_limit_ms: 0,
+                 fetch_details: false
                )
 
       assert results == []
@@ -304,7 +476,8 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
                  runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
                  runner_opts: [sequence: []],
                  config: [email: "", password: ""],
-                 rate_limit_ms: 0
+                 rate_limit_ms: 0,
+                 fetch_details: false
                )
 
       assert results == []
@@ -312,11 +485,8 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
 
     test "returns empty results when login form submission fails" do
       sequence = [
-        # Login: navigate to login page
         {:ok, "ok"},
-        # Login: wait for email input
         {:ok, "ok"},
-        # Login: evaluate login JS returns error
         {:ok, %{"error" => "email_input_not_found"}}
       ]
 
@@ -325,7 +495,8 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
                  runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
                  runner_opts: [sequence: sequence],
                  config: @valid_config,
-                 rate_limit_ms: 0
+                 rate_limit_ms: 0,
+                 fetch_details: false
                )
 
       assert results == []
@@ -333,7 +504,6 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
 
     test "returns empty results when login page navigation fails" do
       sequence = [
-        # Login: navigate to login page fails
         {:error, "Navigation timeout"}
       ]
 
@@ -342,7 +512,8 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
                  runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
                  runner_opts: [sequence: sequence],
                  config: @valid_config,
-                 rate_limit_ms: 0
+                 rate_limit_ms: 0,
+                 fetch_details: false
                )
 
       assert results == []
@@ -357,77 +528,365 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
                )
     end
 
-    test "returns empty list when search navigation fails after successful login" do
-      sequence = [
-        # Login: navigate, wait, evaluate
-        {:ok, "ok"},
-        {:ok, "ok"},
-        {:ok, %{"success" => true}},
-        # Search: navigate fails
-        {:error, "Navigation timeout"}
-      ]
+    test "returns empty list when extraction errors occur" do
+      sequence =
+        login_sequence() ++
+          [
+            # Active: navigate, wait
+            {:ok, "ok"},
+            {:ok, "ok"},
+            # Extraction error
+            {:error, "JavaScript error"}
+          ] ++
+          search_sequence([])
 
       assert {:ok, results} =
                HouseSigma.fetch_listings(
                  runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
                  runner_opts: [sequence: sequence],
                  config: @valid_config,
-                 rate_limit_ms: 0
+                 rate_limit_ms: 0,
+                 fetch_details: false
                )
 
       assert results == []
     end
 
-    test "returns empty list when listing extraction errors occur" do
-      sequence = [
-        # Login: navigate, wait, evaluate
-        {:ok, "ok"},
-        {:ok, "ok"},
-        {:ok, %{"success" => true}},
-        # Search: navigate
-        {:ok, "ok"},
-        # Search: wait for results
-        {:ok, "ok"},
-        # Extraction error
-        {:error, "JavaScript error"}
-      ]
+    test "session/login persists across both search passes (single browser session)" do
+      # Verify that login only happens once, not before each search pass
+      # The login is 3 calls, then both search passes use the same session
+      sequence =
+        login_sequence() ++
+          search_sequence([@sample_listing]) ++
+          search_sequence([@sample_listing_2])
 
       assert {:ok, results} =
                HouseSigma.fetch_listings(
                  runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
                  runner_opts: [sequence: sequence],
                  config: @valid_config,
-                 rate_limit_ms: 0
+                 rate_limit_ms: 0,
+                 fetch_details: false
                )
 
-      assert results == []
+      # If login was called twice, we'd need more sequence entries and it would fail
+      assert length(results) == 2
+    end
+  end
+
+  # -------------------------------------------------------------------
+  # fetch_listings/1 — detail page extraction
+  # -------------------------------------------------------------------
+
+  describe "fetch_listings/1 with detail pages" do
+    defp login_sequence_detail do
+      [
+        {:ok, "ok"},
+        {:ok, "ok"},
+        {:ok, %{"success" => true}}
+      ]
     end
 
-    test "listings are tagged with active status" do
-      sequence = [
-        # Login
+    # Single-page search with results (4 calls)
+    defp search_sequence_detail(listings) when length(listings) > 0 do
+      [
         {:ok, "ok"},
         {:ok, "ok"},
-        {:ok, %{"success" => true}},
-        # Search
-        {:ok, "ok"},
-        {:ok, "ok"},
-        {:ok, [@sample_listing]},
+        {:ok, listings},
         {:ok, false}
       ]
+    end
+
+    # Empty search (3 calls — no check_next)
+    defp search_sequence_detail([]) do
+      [
+        {:ok, "ok"},
+        {:ok, "ok"},
+        {:ok, []}
+      ]
+    end
+
+    # Detail page calls: navigate, wait_for_selector, evaluate
+    defp detail_sequence(detail_data) do
+      [
+        {:ok, "ok"},
+        {:ok, "ok"},
+        {:ok, detail_data}
+      ]
+    end
+
+    test "fetches detail page for each listing and merges data" do
+      # Empty sold pass
+      # Detail page for the one listing
+      sequence =
+        login_sequence_detail() ++
+          search_sequence_detail([@sample_listing]) ++
+          search_sequence_detail([]) ++
+          detail_sequence(@sample_detail)
 
       assert {:ok, results} =
                HouseSigma.fetch_listings(
                  runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
                  runner_opts: [sequence: sequence],
                  config: @valid_config,
-                 rate_limit_ms: 0
+                 rate_limit_ms: 0,
+                 fetch_details: true
+               )
+
+      assert length(results) == 1
+      enriched = Enum.at(results, 0)
+
+      # Stub values preserved
+      assert enriched["mls"] == "A2099001"
+      assert enriched["address"] == "100 Stephen Ave SW"
+
+      # Detail values added
+      assert enriched["lot_size_text"] == "5000 sqft"
+      assert enriched["year_built_text"] == "2005"
+      assert enriched["property_tax_text"] == "$3,200"
+      assert enriched["parking_text"] == "2"
+      assert enriched["days_on_market_text"] == "15"
+      assert enriched["property_type"] == "Detached"
+      assert enriched["original_list_price_text"] == "$699,000"
+    end
+
+    test "fetches detail pages for multiple listings across both passes" do
+      # Active: 1 listing
+      # Sold: 1 listing
+      # Detail for listing 1
+      # Detail for listing 2
+      sequence =
+        login_sequence_detail() ++
+          search_sequence_detail([@sample_listing]) ++
+          search_sequence_detail([@sample_listing_2]) ++
+          detail_sequence(%{"lot_size_text" => "5000 sqft"}) ++
+          detail_sequence(%{"lot_size_text" => "6000 sqft", "sold_price_text" => "$520,000"})
+
+      assert {:ok, results} =
+               HouseSigma.fetch_listings(
+                 runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
+                 runner_opts: [sequence: sequence],
+                 config: @valid_config,
+                 rate_limit_ms: 0,
+                 fetch_details: true
+               )
+
+      assert length(results) == 2
+
+      # Active listing enriched
+      active = Enum.at(results, 0)
+      assert active["lot_size_text"] == "5000 sqft"
+      assert active["_status"] == "active"
+
+      # Sold listing enriched with sold_price_text
+      sold = Enum.at(results, 1)
+      assert sold["lot_size_text"] == "6000 sqft"
+      assert sold["sold_price_text"] == "$520,000"
+      assert sold["_status"] == "sold"
+    end
+
+    test "failed detail page load is logged and skipped, not aborted" do
+      # Empty sold pass
+      # Detail for listing 1 fails (navigate timeout)
+      # Detail for listing 2 succeeds
+      sequence =
+        login_sequence_detail() ++
+          search_sequence_detail([@sample_listing, @sample_listing_2]) ++
+          search_sequence_detail([]) ++
+          [{:error, "Navigation timeout"}] ++
+          detail_sequence(%{"lot_size_text" => "6000 sqft"})
+
+      assert {:ok, results} =
+               HouseSigma.fetch_listings(
+                 runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
+                 runner_opts: [sequence: sequence],
+                 config: @valid_config,
+                 rate_limit_ms: 0,
+                 fetch_details: true
+               )
+
+      assert length(results) == 2
+
+      # First listing has no detail data (failed)
+      first = Enum.at(results, 0)
+      assert first["lot_size_text"] == nil
+
+      # Second listing has detail data
+      second = Enum.at(results, 1)
+      assert second["lot_size_text"] == "6000 sqft"
+    end
+
+    test "listing without URL skips detail page" do
+      listing_no_url = %{
+        "address" => "100 Stephen Ave SW",
+        "city" => "Calgary",
+        "province" => "AB",
+        "list_price" => "$680,000",
+        "mls" => nil
+      }
+
+      sequence =
+        login_sequence_detail() ++
+          search_sequence_detail([listing_no_url]) ++
+          search_sequence_detail([])
+
+      # No detail page calls needed since listing has no URL
+
+      assert {:ok, results} =
+               HouseSigma.fetch_listings(
+                 runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
+                 runner_opts: [sequence: sequence],
+                 config: @valid_config,
+                 rate_limit_ms: 0,
+                 fetch_details: true
+               )
+
+      assert length(results) == 1
+    end
+
+    test "fetch_details: false skips detail page extraction" do
+      sequence =
+        login_sequence_detail() ++
+          search_sequence_detail([@sample_listing]) ++
+          search_sequence_detail([])
+
+      # No detail page calls in sequence
+
+      assert {:ok, results} =
+               HouseSigma.fetch_listings(
+                 runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
+                 runner_opts: [sequence: sequence],
+                 config: @valid_config,
+                 rate_limit_ms: 0,
+                 fetch_details: false
+               )
+
+      assert length(results) == 1
+      # No detail data
+      assert Enum.at(results, 0)["lot_size_text"] == nil
+    end
+
+    test "detail data merges preserving stub values" do
+      # Stub has house_area "1800 sqft", detail also has house_area "1850 sqft"
+      # Map.put_new should preserve the stub value
+      sequence =
+        login_sequence_detail() ++
+          search_sequence_detail([@sample_listing]) ++
+          search_sequence_detail([]) ++
+          detail_sequence(%{"house_area" => "1850 sqft", "lot_size_text" => "5000 sqft"})
+
+      assert {:ok, results} =
+               HouseSigma.fetch_listings(
+                 runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
+                 runner_opts: [sequence: sequence],
+                 config: @valid_config,
+                 rate_limit_ms: 0,
+                 fetch_details: true
+               )
+
+      enriched = Enum.at(results, 0)
+      # Stub value preserved
+      assert enriched["house_area"] == "1800 sqft"
+      # Detail value added (new field)
+      assert enriched["lot_size_text"] == "5000 sqft"
+    end
+
+    test "sold listing enriched with detail sold_price and sold_date" do
+      sold_listing =
+        @sample_listing
+        |> Map.put("sold_price", "$650,000")
+
+      sold_detail = %{
+        "sold_price_text" => "$660,000",
+        "sold_date_text" => "2025-11-15",
+        "lot_size_text" => "5000 sqft"
+      }
+
+      # Empty active pass
+      # Sold pass with one listing
+      # Detail page for sold listing
+      sequence =
+        login_sequence_detail() ++
+          search_sequence_detail([]) ++
+          search_sequence_detail([sold_listing]) ++
+          detail_sequence(sold_detail)
+
+      assert {:ok, results} =
+               HouseSigma.fetch_listings(
+                 runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
+                 runner_opts: [sequence: sequence],
+                 config: @valid_config,
+                 rate_limit_ms: 0,
+                 fetch_details: true
+               )
+
+      assert length(results) == 1
+      raw = Enum.at(results, 0)
+      assert raw["_status"] == "sold"
+      assert raw["sold_price_text"] == "$660,000"
+      assert raw["sold_date_text"] == "2025-11-15"
+
+      {:ok, parsed} = HouseSigma.parse_listing(raw)
+      assert parsed.status == "sold"
+      assert parsed.sold_price == 660_000
+      assert parsed.sold_date == ~D[2025-11-15]
+      assert parsed.lot_size_sqft == 5000
+    end
+
+    test "price history extracted from detail page" do
+      detail_with_history = %{
+        "price_history" => [
+          %{"date" => "2025-06-01", "price" => "$699,000"},
+          %{"date" => "2025-07-15", "price" => "$680,000"}
+        ]
+      }
+
+      sequence =
+        login_sequence_detail() ++
+          search_sequence_detail([@sample_listing]) ++
+          search_sequence_detail([]) ++
+          detail_sequence(detail_with_history)
+
+      assert {:ok, results} =
+               HouseSigma.fetch_listings(
+                 runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
+                 runner_opts: [sequence: sequence],
+                 config: @valid_config,
+                 rate_limit_ms: 0,
+                 fetch_details: true
                )
 
       raw = Enum.at(results, 0)
+      assert length(raw["price_history"]) == 2
+
       {:ok, parsed} = HouseSigma.parse_listing(raw)
-      assert parsed.status == "active"
-      assert parsed.sold_price == nil
+      assert length(parsed.price_history) == 2
+    end
+
+    test "detail extraction error is skipped gracefully" do
+      sequence =
+        login_sequence_detail() ++
+          search_sequence_detail([@sample_listing]) ++
+          search_sequence_detail([]) ++
+          [
+            # Detail: navigate ok, wait ok, extraction fails
+            {:ok, "ok"},
+            {:ok, "ok"},
+            {:error, "JavaScript error"}
+          ]
+
+      assert {:ok, results} =
+               HouseSigma.fetch_listings(
+                 runner: CalgaryHomeSearch.Scrapers.HouseSigmaTest.SequenceMock,
+                 runner_opts: [sequence: sequence],
+                 config: @valid_config,
+                 rate_limit_ms: 0,
+                 fetch_details: true
+               )
+
+      assert length(results) == 1
+      # Listing returned without detail enrichment
+      assert Enum.at(results, 0)["mls"] == "A2099001"
     end
   end
 
@@ -499,6 +958,29 @@ defmodule CalgaryHomeSearch.Scrapers.HouseSigmaTest do
 
       # Only one record in the DB
       assert length(Listings.list_listings()) == 1
+    end
+
+    test "upserts sold listing with detail page data" do
+      raw =
+        @sample_listing
+        |> Map.put("_status", "sold")
+        |> Map.put("sold_price", "$650,000")
+        |> Map.merge(%{
+          "sold_date_text" => "2025-11-15",
+          "lot_size_text" => "5000 sqft",
+          "year_built_text" => "2005",
+          "property_type" => "Detached"
+        })
+
+      {:ok, parsed} = HouseSigma.parse_listing(raw)
+      assert {:ok, listing} = Listings.upsert_listing(parsed)
+
+      assert listing.status == "sold"
+      assert listing.sold_price == 650_000
+      assert listing.sold_date == ~D[2025-11-15]
+      assert listing.lot_size_sqft == 5000
+      assert listing.year_built == 2005
+      assert listing.property_type == "Detached"
     end
   end
 end

@@ -218,7 +218,7 @@
         "Tests pass with mock runner"
       ],
       "priority": 12,
-      "passes": false,
+      "passes": true,
       "notes": "HouseSigma has a 'Sold' tab or filter that shows recently sold properties. Detail pages show extensive sold history including previous sale dates and prices. The browser session from login should remain valid throughout the scrape run."
     },
     {

@@ -40,6 +40,12 @@
 - HouseSigma listing URL format: `https://housesigma.com/bkv2/landing/rootpage/listing?id_listing={id_listing}`
 - HouseSigma Playwright scraper paginates same as RealtorCa: evaluate(extract) → evaluate(check next) → evaluate(click next) with rate limiting
 - HouseSigma accepts `config:` keyword opt for testability (inject mock credentials in tests) — reads from `Application.get_env` by default
+- HouseSigma `fetch_listings/1` runs two search passes (active + sold) within a single browser session — login persists across all navigations
+- HouseSigma sold search URL adds `sold_days=180&status=sold` to the base search URL
+- HouseSigma detail page extraction: navigate → wait_for_selector (15s) → evaluate(@extract_detail_js) — 3 SequenceMock calls per listing
+- HouseSigma `parse_listing/1` now returns all detail fields: lot_size_sqft, year_built, property_tax, parking_spaces, days_on_market, property_type, original_list_price, sold_date, price_history
+- `fetch_details: false` option in HouseSigma.fetch_listings/1 skips detail pages — use in tests that only test search flow
+- When `extract_all_pages` gets an empty list, it returns immediately without checking next page — empty search test sequences need only 3 calls (navigate, wait, extract), not 4
 - SyncGeoLayers worker uses `sync_all/1` with `req_options:` kwarg for testability — `perform/1` delegates to `sync_all/0`
 - Geo layer data: `geo_layers` table has unique index on `name` — worker uses `Repo.get_by(Layer, name: name)` for upsert logic (get-then-insert-or-update)
 - Calgary Open Data GeoJSON endpoints: Community Boundaries (`ab7m-fwn6`), Parks Pathways (`grtb-2v3j`), Parks and Bike Map (`pypc-8664`) — all at `data.calgary.ca/resource/{id}.geojson`
@@ -838,4 +844,40 @@
   - `house_type=D.,S.,R.` filters to Detached, Semi-detached, Row/Townhouse — excludes condos (C.) and apartments (A.)
   - When login fails (no credentials, form errors, navigation timeout), the scraper returns `{:ok, []}` instead of crashing — this matches the acceptance criteria "If login fails, logs error and returns empty results (does not crash)"
   - US-012 will add sold listings search and detail page extraction to the HouseSigma scraper
+---
+
+## 2026-02-01 - US-012 (playwright-listing-scrapers branch)
+- Added two-pass search to HouseSigma: active (For Sale) and sold (last 6 months) listings
+- `fetch_listings/1` now runs login → active search → sold search → detail pages within a single browser session
+- Sold search URL adds `sold_days=180&status=sold` params to filter for recently sold listings
+- Each listing from extraction is tagged with `_status` ("active" or "sold") for `parse_listing/1`
+- Added `@extract_detail_js` JavaScript to extract comprehensive property data from detail pages: address, price, sold price, sold date, MLS, beds, baths, sqft, lot size, year built, property tax, parking, days on market, property type, original list price, lat/lng, price history timeline
+- Added `fetch_details_for_listings/4` — iterates over listing stubs, navigating to each detail page URL with 3-second rate limiting
+- Added `fetch_detail_page/5` — navigates to detail URL, waits for content selector (15s), evaluates extraction JS
+- Added `merge_detail_into_stub/2` — merges detail data using `Map.put_new` (stub values preserved, detail adds new fields)
+- Added `fetch_details: true/false` option (default: true) — allows skipping detail pages in search-only tests
+- Updated `parse_listing/1` to handle all new detail fields: lot_size_sqft, year_built, property_tax, parking_spaces, days_on_market, property_type, original_list_price, sold_date, sold_price (detail page), price_history
+- Changed lat/lng parsing from `parse_float` to `parse_coordinate` (handles float, integer → float, string → float)
+- Added parsing helpers: `parse_coordinate/1`, `parse_lot_size/1` (sqft or acres → sqft), `parse_date/1` (ISO, MM/DD/YYYY, text formats), `parse_price_history/1`, `parse_integer_from_text/1`
+- Sold listings: detail page `sold_price_text` preferred over card price when available via `detail_sold_price` logic
+- Failed detail page loads logged as warning and skipped (don't abort entire scrape)
+- Session/login state persists across all navigations (single browser session per scrape run)
+- Partial failure resilience: if one search pass fails, other pass's results still returned
+- 46 tests covering all acceptance criteria:
+  - **parse_listing/1** (22 tests): existing + detail page fields (lot_size, year_built, property_tax, parking, days_on_market, property_type, original_list_price), lot size acres, sold_date formats (ISO/MDY/text), price_history, detail sold_price preference, detail fields default to nil, integer lat/lng
+  - **fetch_listings/1 search** (12 tests): two-pass (active + sold), sold status tagging, pagination across both passes, empty results, partial failure, login failures (no/empty credentials, form error, nav failure), runner start failure, extraction error, session persistence
+  - **fetch_listings/1 detail** (8 tests): detail merge, multiple listings across passes, failed detail skip, no-URL skip, fetch_details false, stub value preservation, sold enrichment with sold_price/sold_date, price history, extraction error skip
+  - **upsert** (4 tests): create, update, cross-source merge, sold listing with detail data
+- All 203 tests pass, typecheck passes with no warnings, mix precommit passes
+- Files changed:
+  - `lib/calgary_home_search/scrapers/house_sigma.ex` — two-pass search, detail page extraction, updated parse_listing with all detail fields, new parsing helpers
+  - `test/calgary_home_search/scrapers/house_sigma_test.exs` — rewritten with comprehensive tests for sold + detail flow
+- **Learnings for future iterations:**
+  - HouseSigma sold search URL adds `sold_days=180&status=sold` to the base search URL — the `sold_days` param filters for listings sold in the last N days
+  - When `extract_all_pages` gets an empty list `{:ok, []}`, it returns immediately without checking for next page — test sequences for empty search results need only 3 calls (navigate, wait, extract), not 4
+  - The `fetch_details: false` option is essential for tests that only test the search flow, avoiding the need to include detail page sequences in the SequenceMock
+  - `Map.put_new` preserves stub values when merging detail data — the search card's `house_area` is kept even if the detail page provides a different value
+  - `parse_coordinate/1` handles integer → float conversion (e.g., `51` → `51.0`) that `parse_float/1` doesn't handle for integer inputs
+  - `parse_lot_size/1` detects "acre" in text and converts to sqft (× 43,560) — same pattern as RealtorCa
+  - US-013 will implement cross-scraper merge logic in the ScrapeListings worker
 ---
