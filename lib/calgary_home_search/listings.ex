@@ -9,17 +9,74 @@ defmodule CalgaryHomeSearch.Listings do
   alias CalgaryHomeSearch.Listings.Listing
 
   @doc """
-  Returns the list of listings.
+  Returns the list of listings, optionally filtered by the given params.
 
   ## Examples
 
       iex> list_listings()
       [%Listing{}, ...]
 
+      iex> list_listings(%{"status" => "active", "price_min" => "300000"})
+      [%Listing{}, ...]
+
   """
-  def list_listings do
-    Repo.all(Listing)
+  def list_listings(filters \\ %{})
+
+  def list_listings(filters) when is_map(filters) do
+    Listing
+    |> apply_filters(filters)
+    |> Repo.all()
   end
+
+  defp apply_filters(query, filters) do
+    query
+    |> filter_by_status(filters)
+    |> filter_by_price_min(filters)
+    |> filter_by_price_max(filters)
+    |> filter_by_bedrooms_min(filters)
+    |> filter_by_neighbourhood(filters)
+  end
+
+  defp filter_by_status(query, %{"status" => status}) when status != "" do
+    from l in query, where: l.status == ^status
+  end
+
+  defp filter_by_status(query, _), do: query
+
+  defp filter_by_price_min(query, %{"price_min" => price_min}) when price_min != "" do
+    case Integer.parse(price_min) do
+      {min, _} -> from l in query, where: l.price >= ^min
+      :error -> query
+    end
+  end
+
+  defp filter_by_price_min(query, _), do: query
+
+  defp filter_by_price_max(query, %{"price_max" => price_max}) when price_max != "" do
+    case Integer.parse(price_max) do
+      {max, _} -> from l in query, where: l.price <= ^max
+      :error -> query
+    end
+  end
+
+  defp filter_by_price_max(query, _), do: query
+
+  defp filter_by_bedrooms_min(query, %{"bedrooms_min" => bedrooms_min})
+       when bedrooms_min != "" do
+    case Integer.parse(bedrooms_min) do
+      {min, _} -> from l in query, where: l.bedrooms >= ^min
+      :error -> query
+    end
+  end
+
+  defp filter_by_bedrooms_min(query, _), do: query
+
+  defp filter_by_neighbourhood(query, %{"neighbourhood_id" => neighbourhood_id})
+       when neighbourhood_id != "" do
+    from l in query, where: l.neighbourhood_id == ^neighbourhood_id
+  end
+
+  defp filter_by_neighbourhood(query, _), do: query
 
   @doc """
   Gets a single listing.

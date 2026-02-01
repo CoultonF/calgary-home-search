@@ -1,0 +1,342 @@
+{
+  "project": "CalgaryHomeSearch",
+  "branchName": "ralph/full-feature-buildout",
+  "description": "Full feature buildout: scrapers, geo layers, search/filtering, neighbourhood scoring, and production deployment",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "Implement Realtor.ca fetch_listings with pagination and rate limiting",
+      "description": "As a developer, I want the RealtorCa adapter to POST to the Realtor.ca API with Calgary bounding box params and paginate through all result pages with rate limiting.",
+      "acceptanceCriteria": [
+        "fetch_listings/1 POSTs to https://api2.realtor.ca/Listing.svc/PropertySearch_Post with Calgary bounding box (LatitudeMin=50.84, LatitudeMax=51.21, LongitudeMin=-114.32, LongitudeMax=-113.86)",
+        "Pagination loops through all pages using CurrentPage and TotalPages from response",
+        "Minimum 2-second delay between page requests",
+        "User-Agent header is set to mimic a browser",
+        "Returns a list of raw listing maps on success",
+        "Typecheck passes"
+      ],
+      "priority": 1,
+      "passes": true,
+      "notes": "Stub exists at lib/calgary_home_search/scrapers/realtor_ca.ex. API is unauthenticated POST with form-encoded params. Key params: CultureId=1, ApplicationId=1, PropertySearchTypeId=1, TransactionTypeId=2, RecordsPerPage=50."
+    },
+    {
+      "id": "US-002",
+      "title": "Implement Realtor.ca parse_listing to map JSON fields to Listing schema",
+      "description": "As a developer, I want parse_listing/1 to extract and map Realtor.ca JSON fields to our Listing schema fields.",
+      "acceptanceCriteria": [
+        "parse_listing/1 maps address, price, bedrooms, bathrooms, sqft, lat, lng, listing_url from Realtor.ca JSON",
+        "listing_source is set to 'realtor_ca'",
+        "Handles missing optional fields gracefully (nil for sqft if not provided)",
+        "Returns a map compatible with Listings.create_listing/1",
+        "Typecheck passes"
+      ],
+      "priority": 2,
+      "passes": true,
+      "notes": "Response JSON has a Results array. Each result contains Property, Building, and other nested objects."
+    },
+    {
+      "id": "US-003",
+      "title": "Wire RealtorCa adapter into ScrapeListings worker with upsert logic",
+      "description": "As a developer, I want the ScrapeListings worker to call RealtorCa.fetch_listings/1 and upsert results into the listings table.",
+      "acceptanceCriteria": [
+        "ScrapeListings worker calls RealtorCa.fetch_listings/1 and processes results",
+        "Upserts on listing_url to avoid duplicates",
+        "Price and status are updated on re-scrape for existing listings",
+        "Typecheck passes"
+      ],
+      "priority": 3,
+      "passes": true,
+      "notes": "ScrapeListings Oban worker already exists and runs on a 6-hour cron. Add upsert logic using Ecto's on_conflict."
+    },
+    {
+      "id": "US-004",
+      "title": "Write tests for RealtorCa adapter with mocked HTTP responses",
+      "description": "As a developer, I want tests for the RealtorCa adapter so I can verify parsing and pagination logic without hitting the real API.",
+      "acceptanceCriteria": [
+        "Test for fetch_listings/1 with mocked HTTP response verifying pagination",
+        "Test for parse_listing/1 verifying correct field mapping from sample JSON",
+        "Test for upsert logic verifying no duplicates on re-run",
+        "Tests pass"
+      ],
+      "priority": 4,
+      "passes": true,
+      "notes": "Use Req.Test or mock the HTTP client. Include sample Realtor.ca JSON response fixtures."
+    },
+    {
+      "id": "US-005",
+      "title": "Implement HouseSigma session management (login and cookie storage)",
+      "description": "As a developer, I want the HouseSigma adapter to authenticate via their login endpoint and manage session cookies.",
+      "acceptanceCriteria": [
+        "Adapter reads HOUSE_SIGMA_EMAIL and HOUSE_SIGMA_PASSWORD from env config",
+        "Config entries added to config/runtime.exs for house_sigma credentials",
+        "Env vars added to .env.example: HOUSE_SIGMA_EMAIL, HOUSE_SIGMA_PASSWORD",
+        "Login function POSTs credentials and stores the session cookie",
+        "Session cookie is reused across requests within a scrape run",
+        "If credentials are missing, logs a warning and returns {:error, :no_credentials}",
+        "Typecheck passes"
+      ],
+      "priority": 5,
+      "passes": true,
+      "notes": "Stub exists at lib/calgary_home_search/scrapers/house_sigma.ex. Login flow needs to be reverse-engineered from browser devtools. Document discovered endpoints in module docs."
+    },
+    {
+      "id": "US-006",
+      "title": "Implement HouseSigma fetch_listings and parse_listing",
+      "description": "As a developer, I want the HouseSigma adapter to fetch and parse Calgary listings using the authenticated session.",
+      "acceptanceCriteria": [
+        "fetch_listings/1 searches Calgary area using the authenticated session",
+        "parse_listing/1 extracts address, price, bedrooms, bathrooms, sqft, lat, lng, listing_url",
+        "listing_source is set to 'house_sigma'",
+        "Upserts on listing_url to avoid duplicates",
+        "Typecheck passes"
+      ],
+      "priority": 6,
+      "passes": true,
+      "notes": "Some data may be HTML (parse with Floki), some may be JSON. Handle both response formats."
+    },
+    {
+      "id": "US-007",
+      "title": "Write tests for HouseSigma adapter with mocked HTTP responses",
+      "description": "As a developer, I want tests for the HouseSigma adapter covering auth, fetching, and parsing with mocked responses.",
+      "acceptanceCriteria": [
+        "Test for login flow with mocked response",
+        "Test for fetch_listings/1 with mocked authenticated response",
+        "Test for parse_listing/1 verifying correct field mapping",
+        "Test for missing credentials logging warning and returning error",
+        "Tests pass"
+      ],
+      "priority": 7,
+      "passes": true,
+      "notes": "Mock the HTTP client. Include sample HTML/JSON response fixtures."
+    },
+    {
+      "id": "US-008",
+      "title": "Verify SyncGeoLayers worker fetches and stores GeoJSON",
+      "description": "As a developer, I want to verify the SyncGeoLayers worker correctly fetches Calgary open data layers and stores them in the geo_layers table.",
+      "acceptanceCriteria": [
+        "SyncGeoLayers worker runs without errors",
+        "Three layers are stored in DB: Community Boundaries, Parks Pathways, Parks and Bike Map",
+        "Each layer has valid GeoJSON data and fetched_at timestamp",
+        "Re-running updates existing layers instead of creating duplicates",
+        "Typecheck passes"
+      ],
+      "priority": 8,
+      "passes": true,
+      "notes": "Worker is fully implemented. This story is about running it, verifying correctness, and fixing any issues found."
+    },
+    {
+      "id": "US-009",
+      "title": "Verify MapLive loads and displays geo layers with toggle controls",
+      "description": "As a user, I want to see Calgary geo layers on the map and toggle them on/off.",
+      "acceptanceCriteria": [
+        "MapLive loads layers from DB and pushes them to the JS MapHook on mount",
+        "Community boundaries render as semi-transparent polygon fill with stroke",
+        "Parks pathways render as colored line overlays",
+        "Parks and Bike Map renders as green fill overlays",
+        "Toggle controls show/hide each layer independently",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill"
+      ],
+      "priority": 9,
+      "passes": true,
+      "notes": "MapLive and MapHook already support update_layers events and toggle controls. Verify styling is appropriate and fix if needed."
+    },
+    {
+      "id": "US-010",
+      "title": "Add layer legend to the map panel",
+      "description": "As a user, I want a legend on the map showing what each layer color represents.",
+      "acceptanceCriteria": [
+        "Legend displays on the map panel with color swatches matching layer styles",
+        "Legend shows: Community Boundaries, Parks Pathways, Parks and Bike Map",
+        "Legend is visible but does not obstruct the map",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill"
+      ],
+      "priority": 10,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-011",
+      "title": "Add filter controls to ListingLive.Index",
+      "description": "As a user, I want filter controls on the listings page to narrow down results by status, price, bedrooms, and neighbourhood.",
+      "acceptanceCriteria": [
+        "Status dropdown filter with options from the status enum (active, watching, offer, sold, delisted, rejected)",
+        "Price range filter with min and max number inputs",
+        "Bedrooms filter with minimum count selector",
+        "Neighbourhood select dropdown populated from existing neighbourhoods",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill"
+      ],
+      "priority": 11,
+      "passes": true,
+      "notes": "Add controls to the existing ListingLive.Index template."
+    },
+    {
+      "id": "US-012",
+      "title": "Update Listings.list_listings to accept filter params with dynamic Ecto queries",
+      "description": "As a developer, I want list_listings/1 to accept filter params and build dynamic Ecto queries to filter results.",
+      "acceptanceCriteria": [
+        "list_listings/1 accepts a map of optional filter params: status, price_min, price_max, bedrooms_min, neighbourhood_id",
+        "Builds dynamic Ecto query applying only provided filters",
+        "Supports address text search via ILIKE query",
+        "Supports sort options: price_asc, price_desc, newest",
+        "Typecheck passes"
+      ],
+      "priority": 12,
+      "passes": false,
+      "notes": "Current list_listings/0 takes no params. Update to list_listings/1 with optional filter map."
+    },
+    {
+      "id": "US-013",
+      "title": "Add search bar and sort controls to listings page",
+      "description": "As a user, I want a search bar for address text search and sort controls on the listings page.",
+      "acceptanceCriteria": [
+        "Search bar input filters listings by address (ILIKE match)",
+        "Sort controls with options: Price (low to high), Price (high to low), Newest first",
+        "Search and sort work together with other filters",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill"
+      ],
+      "priority": 13,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-014",
+      "title": "Wire filtered listings to map view and persist filters in URL params",
+      "description": "As a user, I want the map to show only my filtered listings and be able to share filtered views via URL.",
+      "acceptanceCriteria": [
+        "Map markers update to show only the current filtered listing set",
+        "Filtered results are pushed to MapHook when filters change",
+        "All filter values persist as URL query params",
+        "Loading a URL with filter params applies those filters on page load",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill"
+      ],
+      "priority": 14,
+      "passes": false,
+      "notes": "Use LiveView handle_params to read URL params and apply filters."
+    },
+    {
+      "id": "US-015",
+      "title": "Write tests for listing filter queries",
+      "description": "As a developer, I want tests verifying the dynamic filter queries return correct results.",
+      "acceptanceCriteria": [
+        "Test filtering by status returns only matching listings",
+        "Test filtering by price range returns listings within range",
+        "Test filtering by bedrooms minimum returns correct results",
+        "Test address search returns matching listings",
+        "Test combining multiple filters works correctly",
+        "Tests pass"
+      ],
+      "priority": 15,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-016",
+      "title": "Add neighbourhood scores display to show page",
+      "description": "As a user, I want to see walkability, transit, and school scores displayed as visual cards on the neighbourhood show page.",
+      "acceptanceCriteria": [
+        "Neighbourhood show page displays walkability_score, transit_score, and school_rating as visual score cards/badges",
+        "Scores show numeric values with appropriate visual styling (e.g., color coding)",
+        "Handles nil scores gracefully (shows 'N/A' or similar)",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill"
+      ],
+      "priority": 16,
+      "passes": false,
+      "notes": "Score fields already exist on the Neighbourhood schema."
+    },
+    {
+      "id": "US-017",
+      "title": "Link neighbourhood show page to its filtered listings with average price",
+      "description": "As a user, I want the neighbourhood page to show its listings and computed average price.",
+      "acceptanceCriteria": [
+        "Neighbourhood show page displays a list of its associated listings",
+        "Average listing price is computed from associated active listings and displayed",
+        "Link to view all listings filtered by this neighbourhood",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill"
+      ],
+      "priority": 17,
+      "passes": false,
+      "notes": "Listings belong_to neighbourhood. Compute avg price with Ecto aggregate query."
+    },
+    {
+      "id": "US-018",
+      "title": "Add neighbourhood detail panel on map boundary click",
+      "description": "As a user, I want to click a community boundary polygon on the map and see neighbourhood details with scores and listing count.",
+      "acceptanceCriteria": [
+        "Clicking a community boundary polygon on the map triggers a neighbourhood detail panel",
+        "Panel shows neighbourhood name, scores, and listing count",
+        "Panel has a link to the full neighbourhood show page",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill"
+      ],
+      "priority": 18,
+      "passes": false,
+      "notes": "Requires JS hook to handle polygon click events and push to LiveView. Match community boundary name to neighbourhood name."
+    },
+    {
+      "id": "US-019",
+      "title": "Add Compare Neighbourhoods side-by-side view",
+      "description": "As a user, I want to compare multiple neighbourhoods side-by-side to evaluate them.",
+      "acceptanceCriteria": [
+        "Compare view allows selecting 2-4 neighbourhoods",
+        "Side-by-side table shows: name, walkability_score, transit_score, school_rating, avg_price, listing count",
+        "Accessible from the neighbourhoods index page",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill"
+      ],
+      "priority": 19,
+      "passes": false,
+      "notes": "New LiveView or component within NeighbourhoodLive."
+    },
+    {
+      "id": "US-020",
+      "title": "Fix production Dockerfile multi-stage build",
+      "description": "As a developer, I want the production Dockerfile to build successfully with a working multi-stage build.",
+      "acceptanceCriteria": [
+        "Dockerfile builds successfully with docker compose build",
+        "Multi-stage build produces a minimal release image",
+        "Image starts the Phoenix app correctly",
+        "Typecheck passes"
+      ],
+      "priority": 20,
+      "passes": false,
+      "notes": "Previous mix phx.gen.release --docker failed due to Docker Hub timeout. Manually fix the Dockerfile. Verify the existing Dockerfile and docker-compose.yml."
+    },
+    {
+      "id": "US-021",
+      "title": "Configure production environment and verify docker compose stack",
+      "description": "As a developer, I want docker compose up to start the full app + postgres stack with migrations running automatically.",
+      "acceptanceCriteria": [
+        ".env.example includes all required production env vars (SECRET_KEY_BASE, DATABASE_URL, PHX_HOST)",
+        "docker compose up starts app and postgres containers",
+        "Migrations run automatically via bin/migrate on startup",
+        "Health check passes at /health endpoint",
+        "Database persists across container restarts via volume",
+        "Typecheck passes"
+      ],
+      "priority": 21,
+      "passes": false,
+      "notes": "Generate SECRET_KEY_BASE with mix phx.gen.secret. Ensure docker-compose.yml has postgres volume and proper env var passthrough."
+    },
+    {
+      "id": "US-022",
+      "title": "Add reverse proxy config and backup strategy documentation",
+      "description": "As a developer, I want a reverse proxy config for HTTPS and a documented backup strategy for the PostgreSQL volume.",
+      "acceptanceCriteria": [
+        "Caddy or nginx config file added for HTTPS reverse proxy to port 4000",
+        "PHX_HOST is configurable via environment variable",
+        "PostgreSQL backup script or documentation added (pg_dump based)",
+        "Typecheck passes"
+      ],
+      "priority": 22,
+      "passes": false,
+      "notes": "Add a Caddyfile or nginx.conf to the project root. Keep backup strategy simple — a cron-based pg_dump script."
+    }
+  ]
+}

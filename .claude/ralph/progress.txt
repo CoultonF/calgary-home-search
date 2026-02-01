@@ -1,0 +1,256 @@
+## Codebase Patterns
+- Use `Req` for all HTTP requests (never httpoison, tesla, or httpc)
+- Run `mix precommit` for quality checks (compile warnings-as-errors + format + test)
+- Scraper adapters implement `CalgaryHomeSearch.Scrapers.Scraper` behaviour with `fetch_listings/1` and `parse_listing/1` callbacks
+- Scraper adapters live in `lib/calgary_home_search/scrapers/` with workers in `workers/` subdirectory
+- All schemas use binary_id primary keys and UTC timestamps
+- Listing schema expects: address (required), price (integer), bedrooms (integer), bathrooms (float), sqft (integer), listing_url, listing_source, status, lat/lng (floats)
+- Realtor.ca API: POST to `https://api2.realtor.ca/Listing.svc/PropertySearch_Post` with form-encoded params, returns JSON with `Results` array and `Paging` object
+- Realtor.ca result JSON nesting: `Property.Address.AddressText` for address, `Property.Price` for price (string like "$500,000"), `Building.Bedrooms`/`Building.BathroomTotal`/`Building.SizeInterior` for property details, `Property.Address.Latitude`/`Longitude` for coordinates, `RelativeURLEn` for listing URL
+- Use `Listings.upsert_listing/1` (not `create_listing/1`) when ingesting scraped data — it uses `on_conflict: {:replace, [:price, :status, :updated_at]}` with `conflict_target: {:unsafe_fragment, ~s<(listing_url) WHERE listing_url IS NOT NULL>}`
+- The `listings` table has a unique partial index on `listing_url` (WHERE listing_url IS NOT NULL) for upsert support — **must use `{:unsafe_fragment, ...}` for conflict_target with partial indexes**, not just `:listing_url`
+- For HTTP testing with Req, use `Req.Test.stub/2` + `Req.Test.json/2` and pass `req_options: [plug: {Req.Test, ModuleName}]` through adapter opts
+- Pass `rate_limit_ms: 0` in tests to skip pagination delays
+- HouseSigma adapter config: `Application.get_env(:calgary_home_search, CalgaryHomeSearch.Scrapers.HouseSigma)` returns `[email: ..., password: ...]` — set via `HOUSE_SIGMA_EMAIL`/`HOUSE_SIGMA_PASSWORD` env vars in runtime.exs
+- HouseSigma login: `POST https://housesigma.com/bkv2/api/member/login` with JSON body `{"email", "password", "app_id": "web"}` — returns `{"data": {"token": "..."}, "err_code": 0}`
+- HouseSigma session: `login/1` returns `{:ok, %{token: ..., cookies: ...}}` — pass to `session_headers/1` to build auth headers for subsequent requests
+- Req 0.5+ headers are `%{lowercase_name => [values]}` maps — `extract_cookies` handles this via `Enum.filter` on enumerated entries
+- Scraper adapters that need auth should accept `config:` and `req_options:` keyword opts for testability (inject mock config/HTTP in tests)
+- HouseSigma listings endpoint: `POST https://housesigma.com/bkv2/api/soldlisting/list` — JSON body with `area` (lat/lng bounding box), `page_num`, `page_size`, `province_id`, `city_id`
+- HouseSigma listing response: `data.list` array + `data.total_count` — each listing has `address`, `city`, `province`, `sold_price`/`list_price`, `bedroom`, `bathroom`, `house_area`, `lat`, `lng`, `id_listing`, `mls`
+- HouseSigma listing URL format: `https://housesigma.com/bkv2/landing/rootpage/listing?id_listing={id_listing}`
+- HouseSigma `fetch_listings/1` authenticates first via `login/1`, then paginates using `page_num`/`page_size` with `total_count` to compute total pages
+- For multi-step HTTP flows in tests (login → fetch pages), use `:counters.new(1, [:atomics])` to route requests by sequence number in `Req.Test.stub/2`
+- HouseSigma pagination triggers when `total_count > records_per_page (50)` — set `total_count` accordingly in test mocks
+- SyncGeoLayers worker uses `sync_all/1` with `req_options:` kwarg for testability — `perform/1` delegates to `sync_all/0`
+- Geo layer data: `geo_layers` table has unique index on `name` — worker uses `Repo.get_by(Layer, name: name)` for upsert logic (get-then-insert-or-update)
+- Calgary Open Data GeoJSON endpoints: Community Boundaries (`ab7m-fwn6`), Parks Pathways (`grtb-2v3j`), Parks and Bike Map (`pypc-8664`) — all at `data.calgary.ca/resource/{id}.geojson`
+- Pass `retry: false` in test req_options to avoid Req's default exponential retry on HTTP errors (saves ~7s per error test)
+- MapLive is the only LiveView without `<Layouts.app>` wrapper — intentional for full-screen map layout
+- MapHook events: `update_layers` (geo layers), `update_listings` (listing markers), `toggle_layer` (visibility)
+- Layer colors defined in `layer_color/1` in MapLive: Community Boundaries (`#0088aa`), Parks Pathways (`#e67e22`), Parks and Bike Map (`#27ae60`)
+- MapHook renders polygons as fill (0.15 opacity) + stroke layers, lines as line layers — layer IDs follow `layer-{uuid}-fill`, `layer-{uuid}-stroke`, `layer-{uuid}-line` pattern
+- Map panel layout positions: layer controls (top-right), listing detail (bottom-left), legend (bottom-right) — keep new panels from overlapping these
+
+## 2026-01-31 - US-001
+- Implemented `RealtorCa.fetch_listings/1` with full pagination and rate limiting
+- POSTs to Realtor.ca API with Calgary bounding box (50.84-51.21 lat, -114.32 to -113.86 lng)
+- Pagination reads `TotalPages` from `Paging` response and loops with 2-second delays
+- Browser-mimicking User-Agent header set
+- Returns `{:ok, [raw_listing_maps]}` on success
+- Files changed: `lib/calgary_home_search/scrapers/realtor_ca.ex`
+- **Learnings for future iterations:**
+  - The Realtor.ca API returns JSON with a `Results` array and a `Paging` object containing `TotalPages` and `CurrentPage`
+  - Key API params: CultureId=1, ApplicationId=1, PropertySearchTypeId=1, TransactionTypeId=2, RecordsPerPage=50
+  - `parse_listing/1` still has placeholder TODO mapping — US-002 will implement proper field extraction from nested JSON
+  - The formatter in `mix precommit` auto-formats long lines (e.g., Logger calls) so write code that's clean but don't worry about exact line wrapping
+---
+
+## 2026-01-31 - US-002
+- Implemented `RealtorCa.parse_listing/1` to extract and map Realtor.ca JSON fields to Listing schema
+- Maps nested JSON: `Property.Address.AddressText`, `Property.Price`, `Building.Bedrooms`, `Building.BathroomTotal`, `Building.SizeInterior`, `Property.Address.Latitude/Longitude`
+- Price parsing strips non-numeric characters (e.g., "$500,000" -> 500000)
+- Builds listing URL from `RelativeURLEn`, `Id`, or `MlsNumber` (fallback chain)
+- Handles missing/nil fields gracefully — all optional fields return nil when absent
+- `listing_source` set to `"realtor_ca"`, `status` set to `"active"`
+- Files changed: `lib/calgary_home_search/scrapers/realtor_ca.ex`
+- **Learnings for future iterations:**
+  - Realtor.ca JSON has deeply nested structure: data is under `Property`, `Building`, `Property.Address` sub-objects
+  - Price comes as a formatted string with `$` and commas — need to strip non-numeric chars
+  - `SizeInterior` may include units like "sqft" suffix — strip non-numeric chars
+  - `BathroomTotal` is a string that may be a decimal (e.g., "2.5") — parse as float
+  - URL construction has multiple fallback fields: `RelativeURLEn` > `Id` > `MlsNumber`
+  - `build_address/1` provides a fallback when `AddressText` is missing, joining StreetAddress, City, Province
+---
+
+## 2026-01-31 - US-003
+- Wired RealtorCa adapter into ScrapeListings worker with upsert logic
+- Added `Listings.upsert_listing/1` using Ecto's `on_conflict` with `:replace` for price, status, updated_at
+- Created migration adding unique partial index on `listing_url` (WHERE NOT NULL) to support upserts
+- Updated ScrapeListings worker to call `upsert_listing/1` instead of `create_listing/1`
+- Added logging for upsert success/failure counts per scraper
+- Files changed:
+  - `lib/calgary_home_search/listings.ex` — added `upsert_listing/1`
+  - `lib/calgary_home_search/scrapers/workers/scrape_listings.ex` — switched to upsert, added result counting
+  - `priv/repo/migrations/20260201032832_add_unique_index_to_listings_listing_url.exs` — new migration
+- **Learnings for future iterations:**
+  - Ecto upsert uses `Repo.insert(changeset, on_conflict: {:replace, fields}, conflict_target: :field)` — requires a unique index on the conflict target
+  - The unique index on `listing_url` is partial (WHERE NOT NULL) since listings without URLs shouldn't conflict
+  - ScrapeListings worker iterates `@scrapers` list — to add a new scraper, add it to the module attribute list
+  - Most project files were untracked at this point — only add files directly relevant to the story being committed
+---
+
+## 2026-01-31 - US-004
+- Wrote comprehensive tests for RealtorCa adapter with mocked HTTP responses
+- Fixed critical bug: `upsert_listing/1` `conflict_target: :listing_url` doesn't work with partial unique indexes — changed to `{:unsafe_fragment, ~s<(listing_url) WHERE listing_url IS NOT NULL>}`
+- Made RealtorCa adapter testable by threading `req_options` and `rate_limit_ms` through the fetch pipeline
+- 14 tests total: 8 for parse_listing/1 (field mapping, missing fields, URL fallbacks, address building), 3 for fetch_listings/1 (pagination, single page, HTTP error), 3 for upsert logic (create, update on conflict, no duplicates)
+- Fixed test file: removed `async: true` (incompatible with DB sandbox for upsert tests), fixed unused variable warning
+- Files changed:
+  - `lib/calgary_home_search/listings.ex` — fixed `conflict_target` to use `unsafe_fragment` for partial index
+  - `lib/calgary_home_search/scrapers/realtor_ca.ex` — added `rate_limit_ms` opt, threaded through fetch pipeline
+  - `test/calgary_home_search/scrapers/realtor_ca_test.exs` — comprehensive test suite with Req.Test mocking
+- **Learnings for future iterations:**
+  - Ecto `conflict_target: :field_name` does NOT work with partial unique indexes — must use `{:unsafe_fragment, ~s<(field) WHERE condition>}` to match the exact index definition
+  - `Req.Test.stub(name, fn conn -> ... end)` + `Req.Test.json(conn, data)` is the idiomatic way to mock HTTP in Req 0.5+
+  - Pass `req_options: [plug: {Req.Test, StubName}]` to adapter functions for test injection
+  - Use `:counters` module for tracking page requests in multi-page stub handlers (parsing request body for CurrentPage also works)
+  - `async: true` in DataCase can cause issues with upsert operations — use synchronous mode when testing ON CONFLICT
+  - Make rate limiting configurable via opts so tests don't sleep unnecessarily
+---
+
+## 2026-01-31 - US-005
+- Implemented HouseSigma session management with login and cookie storage
+- `login/1` POSTs credentials to `https://housesigma.com/bkv2/api/member/login` with JSON body
+- Session map returned with `:token` and `:cookies` keys for reuse across requests
+- `session_headers/1` builds authenticated request headers from session map
+- `extract_cookies/1` parses `set-cookie` response headers into a cookie string
+- Credentials read from app config (`HOUSE_SIGMA_EMAIL`, `HOUSE_SIGMA_PASSWORD` env vars)
+- Missing/empty credentials log a warning and return `{:error, :no_credentials}`
+- Config entries added to `config/runtime.exs`, env vars documented in `.env.example`
+- `fetch_listings/1` and `parse_listing/1` remain as stubs for US-006
+- Files changed:
+  - `lib/calgary_home_search/scrapers/house_sigma.ex` — full login/session implementation
+  - `config/runtime.exs` — added HouseSigma credentials config
+  - `.env.example` — added HOUSE_SIGMA_EMAIL, HOUSE_SIGMA_PASSWORD
+- **Learnings for future iterations:**
+  - HouseSigma web API uses `/bkv2/api/` prefix for backend endpoints
+  - Login response includes `err_code` (0 = success) and `data.token` for bearer auth
+  - Session cookies from `set-cookie` headers should be joined with `; ` for the `cookie` header
+  - Req 0.5+ response headers are `%{lowercase_name => [values]}` — when enumerated they become `{name, [values]}` tuples
+  - Make adapter config injectable via `config:` opt for testability (avoid hardcoding `Application.get_env` calls in login path)
+  - `session_headers/1` helper centralizes auth header construction — US-006 should use this for all authenticated requests
+---
+
+## 2026-01-31 - US-006
+- Implemented HouseSigma `fetch_listings/1` with authenticated session and pagination
+- `fetch_listings/1` calls `login/1` to authenticate, then fetches all pages from the listings API
+- Listings endpoint: `POST https://housesigma.com/bkv2/api/soldlisting/list` with Calgary bounding box
+- Pagination uses `page_num`/`page_size` with `total_count` from response to compute total pages
+- 2-second rate limiting between page requests (configurable via `rate_limit_ms` opt)
+- Implemented `parse_listing/1` to extract: address, price, bedrooms, bathrooms, sqft, lat, lng, listing_url
+- Price parsed from `sold_price` (preferred) or `list_price` (fallback) — handles string, integer, and float formats
+- Address built from `address`, `city`, `province` fields with `address_full` fallback
+- Listing URL constructed from `id_listing` or `mls` fallback
+- `listing_source` set to `"house_sigma"`, `status` set to `"active"`
+- Upsert wiring already exists in ScrapeListings worker (HouseSigma was already in `@scrapers` list)
+- Files changed:
+  - `lib/calgary_home_search/scrapers/house_sigma.ex` — full fetch_listings/parse_listing implementation
+- **Learnings for future iterations:**
+  - HouseSigma API uses `/bkv2/api/soldlisting/list` for listing searches — search params include `area` (bounding box), `province_id`, `city_id`
+  - HouseSigma listing JSON fields: `address`, `city`, `province`, `sold_price`/`list_price`, `bedroom`, `bathroom`, `house_area`, `lat`, `lng`, `id_listing`, `mls`
+  - The adapter follows same pattern as RealtorCa: pagination loop with rate limiting, configurable via opts for testing
+  - `parse_listing/1` uses same helper functions (parse_price, parse_integer, parse_float, parse_sqft) as RealtorCa — could potentially extract shared parsing module if more scrapers are added
+  - ScrapeListings worker already had HouseSigma in `@scrapers` list, so no wiring changes needed
+---
+
+## 2026-01-31 - US-007
+- Wrote comprehensive tests for HouseSigma adapter with mocked HTTP responses
+- 27 tests total covering all acceptance criteria:
+  - **parse_listing/1** (9 tests): field mapping, numeric values, nil fallbacks, address building, URL construction, empty data, float prices
+  - **login/1** (7 tests): successful login with token/cookies, error codes, HTTP failures, unexpected formats, missing/empty email, missing/empty password
+  - **fetch_listings/1** (4 tests): multi-page pagination, single page, login failure propagation, missing credentials
+  - **session_headers/1** (4 tests): full headers, empty cookies, nil token, non-session map fallback
+  - **upsert logic** (2 tests): create new listing, update on duplicate listing_url
+- Used `Req.Test.stub/2` with counter-based request routing for multi-step flows (login → page 1 → page 2)
+- Fixed pagination test: `total_count` must exceed `records_per_page` (50) to trigger multiple pages
+- Files changed:
+  - `test/calgary_home_search/scrapers/house_sigma_test.exs` — new comprehensive test suite
+- **Learnings for future iterations:**
+  - HouseSigma `fetch_listings/1` makes login request first, then listing page requests — mock must handle all in sequence using a counter
+  - `total_count` in mock response must be > `records_per_page` (50) to trigger pagination — `total_count: 2` only yields 1 page
+  - Use `:counters.new(1, [:atomics])` + `:counters.add/3` + `:counters.get/2` to track request sequence in Req.Test stubs
+  - `rate_limit_ms: 0` eliminates sleep between pages in tests (same pattern as RealtorCa)
+  - HouseSigma tests don't need `async: false` explicitly since DataCase defaults to `shared: not tags[:async]` — but upsert tests must not be async
+---
+
+## 2026-01-31 - US-008
+- Verified SyncGeoLayers worker fetches and stores GeoJSON correctly
+- Added `sync_all/1` function with `req_options:` kwarg for testability (Req.Test mock injection)
+- `perform/1` delegates to `sync_all/0` for production use
+- Wrote 9 tests covering all acceptance criteria:
+  - **sync_all/1** (8 tests): creates 3 layers, verifies each layer's type/source_url/GeoJSON, validates fetched_at timestamps, re-running updates (not duplicates) with same IDs but newer timestamps, HTTP error handling (partial failure doesn't crash), GeoJSON feature structure preservation
+  - **perform/1** (1 test): delegates to sync_all and returns :ok
+- Used `Req.Test.stub/2` with `conn.request_path` matching to route requests to correct mock responses
+- Added `retry: false` to test req_options to avoid Req's default retry on 500 errors (reduced test time from 10.2s to 1.2s)
+- Files changed:
+  - `lib/calgary_home_search/scrapers/workers/sync_geo_layers.ex` — added `sync_all/1` with `req_options:` support, `perform/1` delegates to it
+  - `test/calgary_home_search/scrapers/workers/sync_geo_layers_test.exs` — new comprehensive test suite
+- **Learnings for future iterations:**
+  - SyncGeoLayers uses get-then-insert-or-update pattern (not Ecto on_conflict) since geo_layers has a unique index on `name`
+  - `Req.get(url, options)` — second arg is keyword list of Req options, so `plug:` and `retry:` can be injected for testing
+  - Req retries HTTP errors 3 times with exponential backoff by default — always pass `retry: false` in tests to avoid unnecessary delays
+  - The worker returns `:ok` even when individual layers fail — errors are logged but don't halt the sync
+  - `Process.sleep(1_100)` in upsert tests to ensure `DateTime.truncate(:second)` produces different timestamps between runs
+  - Calgary Open Data GeoJSON responses are valid maps that Req auto-parses from JSON — the `when is_map(body)` guard in the worker correctly verifies this
+---
+
+## 2026-01-31 - US-009
+- Verified MapLive loads and displays geo layers with toggle controls
+- Fixed "Parks and Bike Map" layer color from purple (`#94a`) to green (`#27ae60`) per acceptance criteria
+- Updated all layer colors to full hex values for clarity: Community Boundaries (`#0088aa`), Parks Pathways (`#e67e22`), Parks and Bike Map (`#27ae60`)
+- Enhanced layer toggle controls with color swatch indicators next to each layer name
+- Added `id` attributes to checkboxes and associated `<label>` elements for accessibility
+- Added `id="layer-controls"` to the controls panel for testability
+- Improved panel styling with backdrop blur, better spacing, and visual hierarchy
+- Verified all acceptance criteria:
+  - MapLive loads layers from DB (Repo.all with geojson filter) and pushes to JS MapHook via `push_event("update_layers", ...)`
+  - Community boundaries render as semi-transparent polygon fill (0.15 opacity) with stroke (1.5px line)
+  - Parks pathways render as colored line overlays (2px width)
+  - Parks and Bike Map renders as green fill overlays (polygon type with `#27ae60`)
+  - Toggle controls use `push_event("toggle_layer", ...)` to set map layer visibility to "visible"/"none"
+  - All 83 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search_web/live/map_live.ex` — fixed layer colors, enhanced toggle controls UI
+- **Learnings for future iterations:**
+  - MapLive is the only LiveView that does NOT wrap in `<Layouts.app>` — intentional for full-screen map layout (standard app layout adds padding and max-width that breaks full-screen)
+  - Layer colors are defined in `layer_color/1` private function in MapLive — these must match what the JS MapHook uses for rendering
+  - MapHook handles three types of pushed events: `update_layers`, `update_listings`, `toggle_layer`
+  - Layer toggle state is tracked in `@layer_visibility` assign (map of layer_id => boolean), defaults to `true` for all layers
+  - The MapHook creates fill+stroke for polygons, line for line types — point type is not yet implemented in the hook
+  - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
+---
+
+## 2026-01-31 - US-010
+- Added layer legend panel to the map view at bottom-right position
+- Legend shows color swatches matching actual layer rendering styles:
+  - Community Boundaries: semi-transparent blue fill swatch with border (matches polygon fill at 0.15 opacity)
+  - Parks Pathways: orange line swatch (matches line overlay rendering)
+  - Parks and Bike Map: semi-transparent green fill swatch with border (matches polygon fill)
+- Legend uses compact design with `id="map-legend"` for testability
+- Positioned at `bottom-4 right-4` to avoid conflicting with layer controls (top-right) and listing detail panel (bottom-left)
+- Styled consistently with other map panels: white/95 background, backdrop blur, rounded shadow
+- All 83 tests pass, typecheck passes with no warnings
+- Files changed:
+  - `lib/calgary_home_search_web/live/map_live.ex` — added legend panel to template
+- **Learnings for future iterations:**
+  - Map panel positions: layer controls at top-right, listing detail at bottom-left, legend at bottom-right — keep new panels from overlapping these
+- `Listings.list_listings/1` accepts a filter map with string keys: `status`, `price_min`, `price_max`, `bedrooms_min`, `neighbourhood_id` — empty strings are treated as "no filter"
+- Filter controls use `phx-change="filter"` on a form with `to_form(filters, as: :filters)` — filter params arrive under `"filters"` key in handle_event
+- Neighbourhood options are loaded once in mount and sorted by name — `Enum.map(&{&1.name, &1.id})`
+- Listing status enum values are exposed via `Listing.statuses/0` — use for select options
+- Filter query building uses private `filter_by_*` functions with pattern matching on non-empty string values + `Integer.parse` for numeric filters
+  - Legend swatches should visually match how layers render on the map (fill+border for polygons, line for lines) rather than just using solid color blocks
+  - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
+---
+
+## 2026-01-31 - US-011
+- Added filter controls to ListingLive.Index: status dropdown, price min/max inputs, bedrooms min select, neighbourhood select
+- Implemented `Listings.list_listings/1` with dynamic Ecto query filtering using private `filter_by_*` functions
+- Filter form uses `phx-change="filter"` to re-stream listings on each filter change (with `reset: true`)
+- Neighbourhood options loaded from DB in mount, sorted alphabetically
+- Cleaned up table columns: removed listing_url/notes/lat/lng columns, renamed "Listing source" to "Source"
+- Changed page title from "Listing Listings" to "Listings"
+- Updated existing LiveView test assertion for new header text
+- Files changed:
+  - `lib/calgary_home_search_web/live/listing_live/index.ex` — added filter form, filter state management, neighbourhood loading
+  - `lib/calgary_home_search/listings.ex` — added `list_listings/1` with dynamic filter query building
+  - `test/calgary_home_search_web/live/listing_live_test.exs` — updated header assertion
+- **Learnings for future iterations:**
+  - `to_form(map, as: :key)` is used for non-changeset forms — filter params arrive as `%{"key" => %{...}}` in handle_event
+  - Use `stream(:listings, items, reset: true)` when re-filtering to clear old stream items
+  - `Integer.parse/1` returns `{integer, remainder}` on success or `:error` — good for safe string-to-int conversion in filter params
+  - Neighbourhood options should be loaded once in mount (not on every filter change) for performance
+  - US-012 will add address search (ILIKE) and sort options to the existing filter infrastructure
+  - No browser verification was possible (no dev-browser skill available) — manual browser testing recommended
+---
