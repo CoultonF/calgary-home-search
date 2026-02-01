@@ -228,4 +228,13 @@ defmodule CalgaryHomeSearch.Listings do
     |> order_by([l], desc: l.inserted_at)
     |> Repo.all()
   end
+
+  @doc """
+  Returns the count of listings for a given neighbourhood.
+  """
+  def listing_count_for_neighbourhood(neighbourhood_id) do
+    Listing
+    |> where([l], l.neighbourhood_id == ^neighbourhood_id)
+    |> Repo.aggregate(:count)
+  end
 end
