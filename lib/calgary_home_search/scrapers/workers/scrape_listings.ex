@@ -15,7 +15,7 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.ScrapeListings do
   4. Non-nil values preferred for everything else
   """
 
-  use Oban.Worker, queue: :scrapers, max_attempts: 3
+  use Oban.Worker, queue: :scrapers, max_attempts: 3, timeout: :timer.minutes(60)
 
   alias CalgaryHomeSearch.Listings
 
@@ -50,8 +50,11 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.ScrapeListings do
     # Step 3: Upsert merged listings and record price changes
     {inserts, updates, failures} = upsert_and_record_prices(merged_listings)
 
-    # Step 4: Log summary
-    log_summary(source_counts, merge_count, inserts, updates, failures)
+    # Step 4: Assign neighbourhoods to newly upserted listings
+    neighbourhood_count = assign_neighbourhoods()
+
+    # Step 5: Log summary
+    log_summary(source_counts, merge_count, inserts, updates, failures, neighbourhood_count)
 
     :ok
   end
@@ -250,9 +253,21 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.ScrapeListings do
     end
   end
 
+  # --- Step 4: Neighbourhood assignment ---
+
+  defp assign_neighbourhoods do
+    {:ok, count} = Listings.assign_all_neighbourhoods()
+    Logger.info("ScrapeListings: Assigned neighbourhoods to #{count} listing(s)")
+    count
+  rescue
+    e ->
+      Logger.error("ScrapeListings: Neighbourhood assignment failed: #{inspect(e)}")
+      0
+  end
+
   # --- Logging ---
 
-  defp log_summary(source_counts, merge_count, inserts, updates, failures) do
+  defp log_summary(source_counts, merge_count, inserts, updates, failures, neighbourhood_count) do
     source_summary =
       source_counts
       |> Enum.map(fn {name, count} -> "#{name}: #{count}" end)
@@ -265,6 +280,7 @@ defmodule CalgaryHomeSearch.Scrapers.Workers.ScrapeListings do
       New inserts: #{inserts}
       Updates: #{updates}
       Failures: #{failures}
+      Neighbourhoods assigned: #{neighbourhood_count}
     """)
   end
 end

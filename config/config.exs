@@ -57,12 +57,12 @@ config :tailwind,
 # Configure Oban
 config :calgary_home_search, Oban,
   repo: CalgaryHomeSearch.Repo,
-  queues: [scrapers: 2, geo_sync: 1],
+  queues: [scrapers: 1, geo_sync: 1],
   plugins: [
     {Oban.Plugins.Pruner, max_age: 60 * 60 * 24 * 7},
     {Oban.Plugins.Cron,
      crontab: [
-       {"0 */6 * * *", CalgaryHomeSearch.Scrapers.Workers.ScrapeListings},
+       {"0 */12 * * *", CalgaryHomeSearch.Scrapers.Workers.ScrapeListings},
        {"0 3 * * *", CalgaryHomeSearch.Scrapers.Workers.SyncGeoLayers}
      ]}
   ]
