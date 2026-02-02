@@ -308,7 +308,7 @@
         "Tests pass"
       ],
       "priority": 17,
-      "passes": false,
+      "passes": true,
       "notes": "Update Oban config in config/config.exs: scrapers queue max to 1, cron schedule to 0 */12 * * *. The worker timeout can use Oban's built-in timeout option or a Task.async with timeout. Ensure PlaywrightRunner cleanup happens via try/after or similar pattern."
     }
   ]

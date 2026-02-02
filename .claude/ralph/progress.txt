@@ -978,3 +978,21 @@
   - Test polygons use `%Geo.MultiPolygon{}` with SRID 4326 to match the column type — coordinates are `[lng, lat]` pairs forming a closed ring
   - US-017 will wire neighbourhood assignment into ScrapeListings worker and update the cron schedule
 ---
+
+## 2026-02-01 - US-017
+- Wired neighbourhood assignment into ScrapeListings worker: calls `Listings.assign_all_neighbourhoods/0` after all listing upserts complete (Step 4 in the pipeline)
+- Updated Oban config: scrapers queue concurrency reduced from 2 to 1 (only one browser scrape at a time)
+- Changed cron schedule from `0 */6 * * *` (every 6 hours) to `0 */12 * * *` (every 12 hours) since Playwright scrapes are slower
+- Added 60-minute timeout to worker via `use Oban.Worker, timeout: :timer.minutes(60)` — Oban's built-in timeout terminates the job if exceeded
+- PlaywrightRunner cleanup already handled: individual scrapers (RealtorCa, HouseSigma) manage runner lifecycle with `try/after` blocks calling `runner.stop(pid)` — the ScrapeListings worker doesn't directly interact with PlaywrightRunner
+- Added `assign_neighbourhoods/0` private function with rescue block to gracefully handle PostGIS errors without crashing the worker
+- Log summary now includes neighbourhood assignment count
+- Files changed:
+  - `config/config.exs` — Oban queue concurrency and cron schedule
+  - `lib/calgary_home_search/scrapers/workers/scrape_listings.ex` — neighbourhood assignment step, timeout, logging
+- **Learnings for future iterations:**
+  - Oban's `timeout` option in `use Oban.Worker` is the cleanest way to set job execution timeouts — no need for Task.async wrappers
+  - PlaywrightRunner cleanup is handled at the scraper adapter level (each adapter's `fetch_listings/1` manages its own runner via `try/after`), not at the worker level
+  - `Listings.assign_all_neighbourhoods/0` uses `Repo.query!` which raises on errors — wrap in rescue when calling from worker to prevent crash on PostGIS issues
+  - The ScrapeListings worker pipeline is: fetch → merge → upsert/price-record → assign neighbourhoods → log summary
+---
